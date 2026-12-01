@@ -4,6 +4,13 @@ Release entries below are historical records, not current setup instructions.
 For the removal of JWT authentication and migration to shared-key HTTP, see
 [breaking-change migration](self-hosting.md#breaking-change-migration).
 
+## [0.6.0](https://github.com/byteplus-sa/ark-mcp/compare/v0.5.0...v0.6.0) (2026-12-01)
+
+
+### Features
+
+* support Seedance 2.5 4K Draft finals ([#140](https://github.com/byteplus-sa/ark-mcp/issues/140)) ([1156c28](https://github.com/byteplus-sa/ark-mcp/commit/1156c28b4a78e4df57ae7bb081a93c08209501de))
+
 ## [0.5.0](https://github.com/byteplus-sa/ark-mcp/compare/v0.4.0...v0.5.0) (2026-11-27)
 
 
