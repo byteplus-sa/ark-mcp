@@ -739,9 +739,8 @@ Set `model` to an **exact configured ID from `ark_list_models(kind='video')`**;
 every video model listed there names `seedance_create_task` as its tool. Omit
 `model` to use `SEEDANCE_DEFAULT_MODEL`, which defaults to
 `dreamina-seedance-2-5-260628` (Seedance 2.5). Select `resolution="4k"` on
-this same model or a configured 2.5 endpoint for retained server 4K acceptance.
-Current model-specific provider docs list regular 2.5 only through 1080p;
-see the [contract caveat](models.md#video-capabilities-videocapabilities).
+this same model or a configured 2.5 endpoint for ordinary generation or a
+Draft final.
 
 Flash uses `dreamina-seedance-2-5-flash-261115` with `seedance_2_5_flash`
 through this same tool. It is included when bindings are empty; explicit
@@ -756,7 +755,7 @@ for the models configured on a given server):
 | `seedance_2` | 480p, 720p, 1080p, 4k | 4-15 | 9 / 3 / 3 | No | No | — | — |
 | `seedance_2_fast` | 480p, 720p | 4-15 | 9 / 3 / 3 | No | No | — | — |
 | `seedance_2_mini` | 480p, 720p | 4-15 | 9 / 3 / 3 | No | No | — | — |
-| `seedance_2_5` | 480p, 720p, 1080p, 4k | 4-30 | 30 / 10 / 10 | Yes (1080p) | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
+| `seedance_2_5` | 480p, 720p, 1080p, 4k | 4-30 | 30 / 10 / 10 | Yes (1080p default, 4k optional) | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
 | `seedance_2_5_flash` | 480p, 720p | 4-30 | 10 / 5 / 5 | No | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
 
 ### Input
@@ -768,7 +767,7 @@ for the models configured on a given server):
 | `videos` | list[SeedanceVideoInput] | No | — | Schema max 10; per-model max checked at runtime |
 | `audios` | list[SeedanceAudioInput] | No | — | Schema max 10; per-model max checked at runtime. 2.5 models accept audio-only input; 2.0 models need an image or video too |
 | `model` | string | No | `SEEDANCE_DEFAULT_MODEL` | Exact configured ID from `ark_list_models(kind='video')`. With `draft_task_id`, omit to reuse the Draft task's model |
-| `resolution` | `"480p"` \| `"720p"` \| `"1080p"` \| `"4k"` | No | — | Per-model set checked at runtime. `draft=true` allows only `480p` (the default); `draft_task_id` allows only the model's Draft final resolution (the default) |
+| `resolution` | `"480p"` \| `"720p"` \| `"1080p"` \| `"4k"` | No | See description | Per-model set checked at runtime. `draft=true` uses `480p`. `draft_task_id` accepts `1080p` (default) or `4k` |
 | `ratio` | string | No | — | `16:9`, `4:3`, `1:1`, `3:4`, `9:16`, `21:9`, or `adaptive` (provider default). Edit, extend, first-frame, and first/last-frame requests on 2.5 require it omitted or `adaptive` |
 | `duration` | integer | No | — | -1 (auto) or 4 up to the model max (15 for 2.0, 30 for 2.5). `edit` requires -1 or omitted |
 | `omni_reference_task_type` | `"auto"` \| `"reference"` \| `"edit"` \| `"extend"` | No | — | 2.5 models only. `edit`/`extend` need at least one reference video |
@@ -838,9 +837,10 @@ overridden:
      rejected even when they match).
    - `model` may be omitted (the Draft's model is used); a different model is
      rejected.
-   - `resolution` must be omitted or the model's Draft final resolution
-     (`1080p` for 2.5), which is the default. 4K applies to ordinary generation,
-     not Draft promotion.
+   - `resolution` accepts `"1080p"` or `"4k"`. When omitted, Ark MCP submits
+     `"1080p"`. Discovery exposes the accepted values in
+     `video.draft_final_resolutions` and the default in
+     `video.draft_final_resolution`.
    - `return_last_frame`, `watermark`, `execution_expires_after`, `priority`,
      `safety_identifier`, and `output_format` may be set again.
    - Requires `variations=1` and no `variation_prompts`.

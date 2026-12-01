@@ -158,6 +158,7 @@ class VideoCapabilities:
     supports_safety_identifier: bool = True
     supports_draft: bool = False
     draft_final_resolution: str | None = None
+    draft_final_resolutions: tuple[str, ...] = ()
     supports_audio_only_input: bool = False
     supported_task_types: tuple[str, ...] = ()
     supported_output_formats: tuple[str, ...] = ()
@@ -280,6 +281,7 @@ def _seedance_capabilities() -> dict[str, VideoCapabilities]:
                 execution_expires_after_range=(3600, 259200),
                 supports_draft=not is_flash,
                 draft_final_resolution=None if is_flash else "1080p",
+                draft_final_resolutions=() if is_flash else ("1080p", "4k"),
                 supports_audio_only_input=True,
                 supported_task_types=SEEDANCE_2_5_TASK_TYPES,
                 supported_output_formats=("mp4", "mov"),

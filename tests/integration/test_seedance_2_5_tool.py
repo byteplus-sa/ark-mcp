@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -385,8 +385,15 @@ class TestSeedance25DraftMode:
         assert body["resolution"] == "480p"
         assert body["content"][0] == {"type": "text", "text": "a girl holds a fox"}
 
+    @pytest.mark.parametrize(
+        ("resolution", "expected_resolution"), [(None, "1080p"), ("1080p", "1080p"), ("4k", "4k")]
+    )
     async def test_final_from_draft_sends_only_draft_reference(
-        self, seedance_2_5_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
+        self,
+        seedance_2_5_ctx: FakeContext,
+        monkeypatch: pytest.MonkeyPatch,
+        resolution: Literal["1080p", "4k"] | None,
+        expected_resolution: str,
     ) -> None:
         captured: list[Any] = []
 
@@ -405,7 +412,9 @@ class TestSeedance25DraftMode:
         monkeypatch.setattr(SeedanceService, "close", _mock_close)
 
         result = await seedance_create_task(
-            SeedanceCreateTaskInput(draft_task_id="cgt-draft", return_last_frame=True),
+            SeedanceCreateTaskInput(
+                draft_task_id="cgt-draft", resolution=resolution, return_last_frame=True
+            ),
             seedance_2_5_ctx,
         )
 
@@ -415,10 +424,31 @@ class TestSeedance25DraftMode:
         assert body == {
             "model": "dreamina-seedance-2-5-260628",
             "content": [{"type": "draft_task", "draft_task": {"id": "cgt-draft"}}],
-            "resolution": "1080p",
+            "resolution": expected_resolution,
             "watermark": False,
             "return_last_frame": True,
         }
+
+    @pytest.mark.parametrize("resolution", ["480p", "720p"])
+    async def test_final_from_draft_rejects_preview_resolutions_before_submission(
+        self,
+        seedance_2_5_ctx: FakeContext,
+        monkeypatch: pytest.MonkeyPatch,
+        resolution: Literal["480p", "720p"],
+    ) -> None:
+        create_task = AsyncMock()
+        monkeypatch.setattr(
+            GenerationTaskService, "get_task", AsyncMock(return_value=(_draft_task(), None))
+        )
+        monkeypatch.setattr(GenerationTaskService, "close", _mock_close)
+        monkeypatch.setattr(SeedanceService, "create_task", create_task)
+
+        with pytest.raises(ValueError, match="from a Draft task"):
+            await seedance_create_task(
+                SeedanceCreateTaskInput(draft_task_id="cgt-draft", resolution=resolution),
+                seedance_2_5_ctx,
+            )
+        create_task.assert_not_awaited()
 
     @pytest.mark.parametrize("status", ["queued", "running", "failed"])
     async def test_final_from_unfinished_draft_rejected(

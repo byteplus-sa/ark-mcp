@@ -76,13 +76,13 @@ On regular 2.5 and Flash, `omni_reference_task_type` (`auto`, `reference`, `edit
 
 ### Draft mode (regular 2.5 only)
 
-A cheap 480p preview, then a 1080p final render of the one you like. 4K is supported for ordinary generation, not Draft promotion. Each step is billed separately (the Draft as a normal 480p video). Static video cost previews do not account for resolution or duration.
+Start with a 480p preview, then render the selected Draft at 1080p or 4K. Each step is billed separately. Static video cost previews do not account for resolution or duration.
 
 1. `draft: true` with `resolution` omitted or `480p`. Combine with `variations` for several candidates.
 2. Poll with `gen_task_get` until a Draft succeeds (`draft: true` in the result) and review it.
 3. Call again with **only** `draft_task_id` (plus optional overrides below). It must be a succeeded Draft task **you own**, within **14 days of creation** (**7 days** if created before **2026-10-28 10:00 UTC+8**), and `variations` stays 1 with no `variation_prompts`.
 
-**Reused from the Draft, so omit them (rejected even when identical):** `prompt`, `images`, `videos`, `audios`, `duration`, `ratio`, `generate_audio`, `omni_reference_task_type`. The model is also reused (omit `model`; a different one is rejected), as is the Draft's seed. `resolution` must be omitted or the model's Draft final resolution (the default). Still settable on the final call: `return_last_frame`, `watermark`, `execution_expires_after`, `priority`, `safety_identifier`, `output_format`.
+**Reused from the Draft, so omit them (rejected even when identical):** `prompt`, `images`, `videos`, `audios`, `duration`, `ratio`, `generate_audio`, `omni_reference_task_type`. Omit `model` to reuse the Draft's model. The provider also reuses its seed. Set `resolution` to `"4k"` for a 4K final or omit it for 1080p. You can also set `return_last_frame`, `watermark`, `execution_expires_after`, `priority`, `safety_identifier`, and `output_format`.
 
 `draft` and `draft_task_id` are mutually exclusive. On a model without Draft support (2.0 or Flash) both are rejected.
 
@@ -91,7 +91,7 @@ A cheap 480p preview, then a 1080p final render of the one you like. 4K is suppo
 ```
 
 ```json
-{ "draft_task_id": "<succeeded draft task_id>" }
+{ "draft_task_id": "<succeeded draft task_id>", "resolution": "4k" }
 ```
 
 ### Output handling

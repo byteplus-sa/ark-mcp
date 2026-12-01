@@ -86,9 +86,8 @@ provider activation or account-entitlement check.
 or an endpoint bound to `seedance_2_5`. No separate model, binding, or feature
 flag is needed. Old separate-model configuration must be removed explicitly;
 the server provides no compatibility aliases.
-This is retained server acceptance, not proof of provider support. Current
-model-specific API docs list regular 2.5 only through 1080p; confirm acceptance
-before paid 4K use. See the [contract caveat](https://byteplus-sa.github.io/ark-mcp/models/#video-capabilities-videocapabilities).
+ModelArk documents 4K for ordinary generation and Draft finals. See the
+[Seedance 2.5 tutorial](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/seedance-2-5).
 
 ## Seedance (`kind: video`)
 
@@ -97,7 +96,7 @@ before paid 4K use. See the [contract caveat](https://byteplus-sa.github.io/ark-
 | 2.0 | 480p, 720p, 1080p, 4k | 4-15 s | 9 / 3 / 3 | No | No | none | none |
 | 2.0 Fast | 480p, 720p | 4-15 s | 9 / 3 / 3 | No | No | none | none |
 | 2.0 Mini | 480p, 720p | 4-15 s | 9 / 3 / 3 | No | No | none | none |
-| 2.5 (default) | 480p, 720p, 1080p, 4k | 4-30 s | 30 / 10 / 10 | Yes (1080p) | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
+| 2.5 (default) | 480p, 720p, 1080p, 4k | 4-30 s | 30 / 10 / 10 | Yes (1080p default, 4k optional) | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
 | 2.5 Flash | 480p, 720p | 4-30 s | 10 / 5 / 5 | No | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
 
 - **Ratios** for every family: `16:9`, `4:3`, `1:1`, `3:4`, `9:16`, `21:9`, `adaptive`.
@@ -108,7 +107,7 @@ before paid 4K use. See the [contract caveat](https://byteplus-sa.github.io/ark-
 
 **Choosing a model.** Use regular 2.5 for 4K or Draft mode. Flash shares the 2.5 reference/edit/extend features up to 30 s at 480p/720p but rejects Draft requests. Use 2.0 when its legacy behavior is needed, or Fast/Mini for speed and lower cost. Static video estimates do not account for resolution or duration; Flash reuses the static 2.5 per-task fallback, not its token-based provider price.
 
-**Draft mode (regular 2.5 only; not Flash).** Step 1: `draft: true` renders a cheap 480p preview (resolution omitted or `480p`). Step 2, once the Draft task has succeeded (within 14 days of creation, or 7 if created before 2026-10-28 10:00 UTC+8; owned by the caller): `draft_task_id` renders the final video at **1080p**, not 4K. The provider reuses the Draft's model, prompt, media, duration, ratio, seed, `generate_audio`, and `omni_reference_task_type`, so omit them (they are rejected even when they match); leave `variations` at 1. `return_last_frame`, `watermark`, `execution_expires_after`, `priority`, `safety_identifier`, and `output_format` may be set again. Each step is billed separately. Polling and the `draft` flag in results: [polling-and-artifacts.md](polling-and-artifacts.md).
+**Draft mode on regular 2.5.** Use `draft: true` for a 480p preview, with resolution omitted or set to `480p`. Once a Draft succeeds, pass its `draft_task_id` with `resolution="4k"` for a 4K final. Omitted resolution defaults to 1080p. Discovery reports the accepted values in `video.draft_final_resolutions` and the default in `video.draft_final_resolution`. The caller must own the Draft, and the ID expires 14 days after creation (7 days if created before 2026-10-28 10:00 UTC+8). See the [Draft request fields](tool-reference.md#draft-mode-regular-25-only) and [polling guidance](polling-and-artifacts.md).
 
 ## Seedream (`kind: image`)
 

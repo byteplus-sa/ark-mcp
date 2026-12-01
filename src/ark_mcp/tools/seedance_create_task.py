@@ -101,9 +101,8 @@ class SeedanceCreateTaskInput(BaseModel):
     resolution: Literal["480p", "720p", "1080p", "4k"] | None = Field(
         None,
         description=(
-            "Resolution: server accepts all four for regular 2.5; verify provider 4K support. "
-            "Flash only 480p/720p. "
-            "Draft preview: 480p; final: 1080p (defaults when omitted). "
+            "Regular 2.5 accepts all four resolutions. Flash accepts 480p and 720p. "
+            "Draft preview: 480p. Draft final: 1080p (default) or 4k. "
             "Per-model limits: ark_list_models."
         ),
     )
@@ -171,9 +170,9 @@ class SeedanceCreateTaskInput(BaseModel):
         min_length=1,
         description=(
             "Draft step 2: succeeded Draft ID, at most 14 days old (7 if created before "
-            "2026-10-28 10:00 UTC+8), to render the final video. Omit prompt, media, duration, ratio, generate_audio and "
-            "omni_reference_task_type (the provider reuses the Draft's); resolution must be "
-            "omitted or the Draft final resolution. Requires variations=1."
+            "2026-10-28 10:00 UTC+8), to render the final video. Omit prompt, media, duration, "
+            "ratio, generate_audio and omni_reference_task_type (the provider reuses the Draft's). "
+            "Set resolution to 1080p or 4k. Omitting it renders at 1080p. Requires variations=1."
         ),
     )
     variations: int = Field(
@@ -347,9 +346,9 @@ async def seedance_create_task(
     """Create Seedance video tasks, variations, or a free dry-run preview.
 
     Choose model and limits with ark_list_models(kind='video'); invalid requests
-    fail before submission. Regular 2.5 accepts 4K locally; verify provider support.
-    Flash only 480p/720p, without Draft.
-    Draft previews are 480p; finals are 1080p. Cost previews are static.
+    fail before submission. Regular 2.5 supports 4K. Flash supports 480p/720p.
+    Regular 2.5 Draft previews are 480p and finals are 1080p by default or 4K
+    when requested. Cost previews are static.
     Submit via ark_job_submit, then poll task IDs with gen_task_get; never resubmit
     to poll, because each create starts new billed tasks.
     """
@@ -402,13 +401,15 @@ def _apply_draft_final_resolution(
 ) -> SeedanceCreateTaskInput:
     if input.draft_task_id is None or caps.draft_final_resolution is None:
         return input
-    final = caps.draft_final_resolution
+    default_resolution = caps.draft_final_resolution
     if input.resolution is None:
-        return input.model_copy(update={"resolution": final})
-    if input.resolution != final:
+        return input.model_copy(update={"resolution": default_resolution})
+    if input.resolution not in caps.draft_final_resolutions:
+        allowed = ", ".join(caps.draft_final_resolutions)
         raise ValueError(
             f"Resolution '{input.resolution}' is not supported for a final video rendered "
-            f"from a Draft task on '{caps.model_id}'. Omit resolution or set it to '{final}'."
+            f"from a Draft task on '{caps.model_id}'. Choose {allowed} "
+            f"or omit resolution for {default_resolution}."
         )
     return input
 

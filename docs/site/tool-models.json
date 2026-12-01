@@ -35,7 +35,7 @@
         "name": "Seedance 2.5",
         "id": "`dreamina-seedance-2-5-260628`",
         "availability": "Built-in default.",
-        "capabilities": "480p/720p/1080p/4K on the same model; 4-30 s or auto; 30 images / 10 videos / 10 audios; audio-only references; structured edit/extend; MP4/MOV; Draft final at 1080p, not 4K; Draft window 14 days (7 for creation before 2026-10-28 10:00 UTC+8)."
+        "capabilities": "480p/720p/1080p/4K on the same model; 4-30 s or auto; 30 images / 10 videos / 10 audios; audio-only references; structured edit/extend; MP4/MOV; 480p Drafts with 1080p (default) or 4K finals; Draft window 14 days (7 for creation before 2026-10-28 10:00 UTC+8)."
       },
       {
         "name": "Seedance 2.5 Flash",

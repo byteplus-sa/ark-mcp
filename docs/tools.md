@@ -788,10 +788,9 @@ resubmit the create tool to poll**: each call starts new billed tasks.
 - **`model` takes an exact configured ID** from `ark_list_models(kind='video')`,
   which also lists each model's limits. Omit it to use `SEEDANCE_DEFAULT_MODEL`
   (default `dreamina-seedance-2-5-260628`, Seedance 2.5).
-- **4K is a resolution, not a separate model.** Set `resolution="4k"` on
-  `dreamina-seedance-2-5-260628` or a configured 2.5 endpoint. This is retained
-  server acceptance; current model-specific provider docs do not list regular
-  2.5 4K. See the [contract caveat](models.md#video-capabilities-videocapabilities).
+- **4K on regular 2.5.** Set `resolution="4k"` on
+  `dreamina-seedance-2-5-260628` or a configured 2.5 endpoint for ordinary
+  generation or a Draft final.
 - **Flash** uses `dreamina-seedance-2-5-flash-261115` with family
   `seedance_2_5_flash`: 480p/720p and no Draft mode. It is added automatically
   when bindings are empty; explicit binding lists must include it themselves.
@@ -808,7 +807,7 @@ server has configured):
 |---|---|---|---|---|---|---|---|
 | Seedance 2.0 | 480p, 720p, 1080p, 4k | 4-15 | 9 / 3 / 3 | No | No | No | No |
 | Seedance 2.0 Fast, 2.0 Mini | 480p, 720p | 4-15 | 9 / 3 / 3 | No | No | No | No |
-| Seedance 2.5 | 480p, 720p, 1080p, 4k | 4-30 | 30 / 10 / 10 | Yes (1080p) | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
+| Seedance 2.5 | 480p, 720p, 1080p, 4k | 4-30 | 30 / 10 / 10 | Yes (1080p default, 4k optional) | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
 | Seedance 2.5 Flash | 480p, 720p | 4-30 | 10 / 5 / 5 | No | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
 
 Static video cost estimates are not provider quotes and do not account for
@@ -824,7 +823,7 @@ fallback; it is not a quote derived from the provider's token prices.
 | `videos` | list[SeedanceVideoInput] | No | Up to 10 reference videos (per-model maximum at runtime); URL string, `asset://<asset_id>`, or `{"url": ...}` |
 | `audios` | list[SeedanceAudioInput] | No | Up to 10 reference audio clips (per-model maximum at runtime). Seedance 2.5 models accept audio as the only media input; 2.0 models need an image or video as well |
 | `model` | string | No | Exact configured model ID from `ark_list_models(kind='video')`; omit for the default. With `draft_task_id`, omit it to reuse the Draft task's model |
-| `resolution` | `"480p"` \| `"720p"` \| `"1080p"` \| `"4k"` | No | Output resolution; supported set checked per model. `draft=true` allows only `480p` (the default); `draft_task_id` allows only the model's Draft final resolution (the default) |
+| `resolution` | `"480p"` \| `"720p"` \| `"1080p"` \| `"4k"` | No | Output resolution checked per model. `draft=true` uses `480p`. `draft_task_id` accepts `1080p` (default) or `4k` |
 | `ratio` | `"16:9"` \| `"4:3"` \| `"1:1"` \| `"3:4"` \| `"9:16"` \| `"21:9"` \| `"adaptive"` | No | Aspect ratio; `adaptive` is the provider default. Edit, extend, first-frame, and first/last-frame requests on Seedance 2.5 require it omitted or `adaptive` |
 | `duration` | integer | No | `-1` for auto, or 4 up to the model's maximum (15 for 2.0, 30 for 2.5). `edit` requires `-1` or omitted |
 | `omni_reference_task_type` | `"auto"` \| `"reference"` \| `"edit"` \| `"extend"` | No | Seedance 2.5 models only. `edit`/`extend` need at least one reference video and `ratio` omitted or `adaptive`; `edit` also needs `duration` omitted or `-1` |
@@ -878,9 +877,7 @@ do not.
    the Draft task's model, prompt, media, duration, ratio, seed,
    `generate_audio`, and `omni_reference_task_type`, so those fields (and
    `draft`, even `false`) must be omitted; the provider rejects them even when
-   they match. `resolution` may only be omitted or the model's Draft final
-   resolution, which is also the default: `1080p` on Seedance 2.5.
-   Ordinary generation supports 4K, but Draft promotion remains 1080p.
+   they match. Set `resolution` to `"4k"` for a 4K final or omit it for 1080p.
    `return_last_frame`, `watermark`, `execution_expires_after`, `priority`,
    `safety_identifier`, and `output_format` can be set again; omitted values
    use the model defaults, not the Draft's values. The final video is billed
@@ -891,6 +888,15 @@ that it succeeded, that it was created in Draft mode, and that it is within
 **14 days of creation** (**7 days** if created before **2026-10-28 10:00 UTC+8**).
 If `model` is omitted, the tool uses the Draft task's model; a
 different `model` is rejected.
+
+For a 4K final, pass this as `arguments.input` in the background job:
+
+```json
+{
+  "draft_task_id": "<succeeded draft task ID>",
+  "resolution": "4k"
+}
+```
 
 ### Output
 

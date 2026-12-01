@@ -129,8 +129,8 @@ from configuration and replace any `seedance_2_5_premium` binding with the
 current 2.5 model and family. There is no automatic alias or rerouting of old
 model IDs.
 
-Draft previews remain 480p and Draft-to-final rendering remains 1080p;
-4K currently applies to ordinary generation, not Draft promotion. Static
+Draft previews render at 480p. A final render uses 1080p by default. To render
+in 4K, pass `resolution="4k"` with the successful `draft_task_id`. Static
 video cost previews do not account for resolution or duration.
 
 ### Seedance 2.5 Flash
