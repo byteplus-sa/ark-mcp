@@ -66,10 +66,14 @@ async def test_lists_every_configured_kind(configured: None) -> None:
     assert seedance_2_5["tool"] == "seedance_create_task"
     assert seedance_2_5["video"]["duration_seconds"] == [4, 30]
     assert seedance_2_5["video"]["supports_draft"] is True
+    assert seedance_2_5["video"]["draft_final_resolution"] == "1080p"
+    assert seedance_2_5["video"]["draft_final_resolutions"] == ["1080p", "4k"]
     assert seedance_2_5["video"]["task_types"] == ["auto", "reference", "edit", "extend"]
     assert seedance_2_5["video"]["resolutions"] == ["480p", "720p", "1080p", "4k"]
     seedance_2 = models["dreamina-seedance-2-0-260128"]
     assert seedance_2["is_default"] is True
+    assert seedance_2["video"]["draft_final_resolution"] is None
+    assert seedance_2["video"]["draft_final_resolutions"] == []
     assert seedance_2["video"]["task_types"] == []
     assert seedance_2["video"]["resolutions"][-1] == "4k"
 

@@ -40,13 +40,13 @@ separate tools. The flow is discovery → create → poll:
   Seedance 2.5 Flash (`dreamina-seedance-2-5-flash-261115`, family
   `seedance_2_5_flash`) uses the same tool, supports 480p/720p and 4-30s with
   reference/edit/extend features and 10 images / 5 videos / 5 audios, but no
-  Draft mode. Regular 2.5 Drafts have a 14-day window for creation at or after
+  Draft mode. Regular 2.5 Draft previews are 480p. Final renders default to
+  1080p and accept `resolution="4k"` with `draft_task_id`. Drafts have a
+  14-day window for creation at or after
   2026-10-28 10:00 UTC+8; earlier Drafts retain seven days. Authenticated HTTP
   with regular 2.5 enabled requires `STATE_PRUNE_MAX_AGE_DAYS >= 14`. Empty bindings
   add Flash alongside the selected default; explicit binding lists remain
-  authoritative. Regular 2.5 remains the default. Retained regular 2.5 4K
-  acceptance differs from current model-specific provider docs; see
-  `docs/models.md` for the contract caveat.
+  authoritative. Regular 2.5 remains the default.
 - **Generation tasks** — `gen_task_get`, `gen_task_list` and
   `gen_task_cancel_or_delete` poll, list and cancel Seedance tasks
   (scopes `gen:read` / `gen:delete`).

@@ -98,10 +98,8 @@ flowchart LR
 - Per-model limits (resolutions, durations, reference counts, Draft support,
   formats) are checked at runtime. **All violations come back in one error**
   that points to `ark_list_models`; fix them all, or use `dry_run`.
-- `SEEDANCE_DEFAULT_MODEL` is Seedance 2.5. **4K is a resolution**:
-  use `resolution="4k"` on the same model, with no separate binding or flag.
-  This is retained server acceptance; current model-specific provider docs
-  omit regular 2.5 4K. Confirm provider support before paid use.
+- `SEEDANCE_DEFAULT_MODEL` is Seedance 2.5. Use `resolution="4k"` on that
+  model for ordinary generation or a Draft final.
 - **Flash** uses `model="dreamina-seedance-2-5-flash-261115"` on the same tool,
   with 480p/720p and no Draft. Empty bindings include it automatically;
   explicit binding lists must add it themselves. Discovery does not prove
@@ -150,10 +148,11 @@ flowchart LR
 
 - **Draft (regular 2.5 only, not Flash):** `draft=true` makes a cheap 480p preview; once it
   has `succeeded` (within 14 days of creation, or 7 if created before
-  2026-10-28 10:00 UTC+8), call again with only `draft_task_id`
-  (plus `return_last_frame`, `watermark`, `output_format` and similar) to render
-  the final video at 1080p, not 4K. The Draft's model, prompt, media, duration and ratio are
-  reused and must be omitted; `variations` must be 1.
+  2026-10-28 10:00 UTC+8), call again with `draft_task_id` and
+  `resolution="4k"` for a 4K final. Omit resolution for 1080p.
+  The tool reuses the Draft's model, prompt, media, duration, and ratio.
+  Leave `variations` at 1. For allowed overrides, see
+  [Draft mode](references/tool-reference.md#draft-mode-regular-25-only).
 - Video references must be public HTTPS URLs (or `asset://`); use
   `media_upload` for local files.
 - Refer to `asset://` references in prompts as "Image 1", "Video 1" by position.

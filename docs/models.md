@@ -147,10 +147,11 @@ Only `supported_resolutions` differs:
 > No additional model or feature flag is required for 4K. Custom endpoints
 > bound to `seedance_2_5` share these same resolution limits.
 >
-> Draft mode is described by `supports_draft` and `draft_final_resolution`:
-> Only regular 2.5 sets `supports_draft=True`; Flash sets it to `False` with
-> `draft_final_resolution=None`. Drafts are always `480p`, and a final rendered
-> from a Draft is `1080p`. 4K Draft promotion is not advertised or accepted.
+> Only regular 2.5 supports Draft mode. Draft previews are `480p`.
+> Discovery reports the default final resolution as `draft_final_resolution`
+> (`1080p`) and the accepted values as `draft_final_resolutions`
+> (`["1080p", "4k"]`). Models without Draft support report `null` and
+> `[]`, respectively.
 
 The GA [create-task API](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/create-video-generation-task-api)
 (accessed 2026-11-16) confirms Flash's 10/5/5 reference limits. Drafts created
@@ -159,12 +160,10 @@ earlier Drafts retain **seven days**. The local check selects the window using
 the provider's creation timestamp, not the current date. Missing or unparsable
 timestamps leave the expiry decision to the provider.
 
-**Regular 2.5 4K contract caveat:** the server retains its existing `4k`
-resolution acceptance on the same model, but the current model-specific API
-docs list regular 2.5 only through 1080p and assign 4K to 2.0. The generic
-OpenAPI resolution enum includes `4k` without establishing support for a
-specific model. A successful dry run proves local validation only, not
-provider acceptance; confirm support before a paid regular 2.5 4K request.
+The [create-task API](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/create-video-generation-task-api)
+and [Seedance 2.5 Draft tutorial](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/seedance-2-5)
+(accessed 2026-12-01) document 4K for regular 2.5 generation and Draft finals.
+Dry runs preview local validation and the request sent to the provider.
 
 **Every Seedance model is called through one tool, `seedance_create_task`.**
 Its input schema advertises the widest limits; at runtime the tool checks the

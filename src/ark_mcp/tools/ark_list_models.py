@@ -63,7 +63,11 @@ class VideoModelLimits(BaseModel):
     )
     draft_final_resolution: str | None = Field(
         None,
-        description="Resolution a Draft task renders to when finalized; null without Draft support.",
+        description="Default Draft final resolution when omitted, or null without Draft support.",
+    )
+    draft_final_resolutions: list[str] = Field(
+        ...,
+        description="Accepted resolutions for a Draft final render, empty without Draft support.",
     )
     supports_audio_only_input: bool = Field(
         ..., description="Whether audio may be the only media input."
@@ -320,6 +324,7 @@ def _video_info(caps: VideoCapabilities, settings: Settings) -> ModelInfo:
             max_reference_audios=caps.max_reference_audios,
             supports_draft=caps.supports_draft,
             draft_final_resolution=caps.draft_final_resolution,
+            draft_final_resolutions=list(caps.draft_final_resolutions),
             supports_audio_only_input=caps.supports_audio_only_input,
             task_types=list(caps.supported_task_types),
             output_formats=list(caps.supported_output_formats),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterator
+from typing import Literal
 
 import pytest
 from fastmcp import Client
@@ -89,6 +90,7 @@ async def test_flash_discovery_shares_the_existing_tool_and_keeps_regular_defaul
     ) == (30, 10, 10)
     assert flash["video"]["supports_draft"] is False
     assert flash["video"]["draft_final_resolution"] is None
+    assert flash["video"]["draft_final_resolutions"] == []
     assert flash["video"]["task_types"] == ["auto", "reference", "edit", "extend"]
     assert flash["video"]["output_formats"] == ["mp4", "mov"]
     assert not any("flash" in tool.name for tool in tools)
@@ -195,17 +197,21 @@ async def test_flash_rejects_draft_preview_before_submission(
     assert captured_creates == []
 
 
+@pytest.mark.parametrize("resolution", [None, "4k"])
 async def test_flash_rejects_draft_promotion_before_submission(
     flash_ctx: FakeContext,
     captured_creates: list[SeedanceCreateProviderRequest],
     monkeypatch: pytest.MonkeyPatch,
+    resolution: Literal["4k"] | None,
 ) -> None:
     async def load(task_id: str, ctx: FakeContext) -> GenerationTaskResponse:
         return GenerationTaskResponse(id=task_id, model=MODEL, draft=True, status="succeeded")
 
     monkeypatch.setattr("ark_mcp.tools.seedance_create_task.load_draft_task", load)
     with pytest.raises(ValueError, match=r"Draft mode .* is not supported"):
-        await seedance_create_task(SeedanceCreateTaskInput(draft_task_id="draft-1"), flash_ctx)
+        await seedance_create_task(
+            SeedanceCreateTaskInput(draft_task_id="draft-1", resolution=resolution), flash_ctx
+        )
     assert captured_creates == []
 
 

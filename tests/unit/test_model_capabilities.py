@@ -307,6 +307,7 @@ class TestExactModelResolution:
         assert caps.family is ModelFamily.SEEDANCE_2_5
         assert caps.supports_draft is True
         assert caps.draft_final_resolution == "1080p"
+        assert caps.draft_final_resolutions == ("1080p", "4k")
         assert caps.supported_output_formats == ("mp4", "mov")
 
     def test_omitted_model_uses_configured_default(self, two_seedance_bindings: None) -> None:

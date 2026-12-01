@@ -44,6 +44,7 @@ SEEDANCE_2_5 = replace(
     duration_range=(4, 30),
     supports_draft=True,
     draft_final_resolution="1080p",
+    draft_final_resolutions=("1080p", "4k"),
     supports_audio_only_input=True,
     supported_task_types=SEEDANCE_2_5_TASK_TYPES,
     supported_output_formats=("mp4", "mov"),
