@@ -4,6 +4,13 @@ Release entries below are historical records, not current setup instructions.
 For the removal of JWT authentication and migration to shared-key HTTP, see
 [breaking-change migration](self-hosting.md#breaking-change-migration).
 
+## [0.6.1](https://github.com/byteplus-sa/ark-mcp/compare/v0.6.0...v0.6.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* harden Ark MCP runtime and deployment ([#145](https://github.com/byteplus-sa/ark-mcp/issues/145)) ([6318b5a](https://github.com/byteplus-sa/ark-mcp/commit/6318b5a59a6a4658da48d6a294e98af0bc38ac58))
+
 ## [0.6.0](https://github.com/byteplus-sa/ark-mcp/compare/v0.5.0...v0.6.0) (2026-12-01)
 
 
