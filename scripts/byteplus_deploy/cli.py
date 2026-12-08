@@ -15,12 +15,12 @@ import ssl
 import subprocess
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-import httpx
-
 from .cloud import Cloud
+from .endpoint import DeploymentEndpoint, probe_client, stream_client_factory
 from .private import (
     configuration_digest,
     encrypt_payload,
@@ -31,6 +31,8 @@ from .private import (
 from .registry import check_image
 from .secrets import SecretReference, fetch_provider_keys
 from .workspace import Workspace, atomic_private, read_private, validate_config
+
+_VERIFY_MOUNT = "python3 /opt/ark-mcp/prepare_state.py --verify-mounted"
 
 
 def terraform(workspace: Workspace, binary: str, arguments: list[str]) -> str:
@@ -267,6 +269,18 @@ class Guest:
                 )
             time.sleep(2)
 
+    def state_operation(self, name: str, command: str, *, timeout: int = 600) -> str:
+        """Guard new retained-state operations without replaying a legacy command."""
+        previous = self.workspace.journal()["operations"].get(name)
+        if (
+            previous
+            and previous["status"] in {"submitting", "working", "succeeded"}
+            and previous["command_sha256"] == hashlib.sha256(command.encode()).hexdigest()
+        ):
+            # These states can only poll a recorded invocation, return, or refuse replay.
+            return self.operation(name, command, timeout=timeout)
+        return self.operation(name, f"set -eu\n{_VERIFY_MOUNT}\n{command}", timeout=timeout)
+
     def transfer(
         self, name: str, payload: bytes, arguments: list[str], *, timeout: int = 900
     ) -> None:
@@ -298,7 +312,7 @@ else:
 print(key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode())
 PY
 """
-        public = self.operation(name + "-key", key_command).encode()
+        public = self.state_operation(name + "-key", key_command).encode()
         local = self.workspace.path / f"{label}.envelope"
         if not local.exists():
             atomic_private(
@@ -326,13 +340,13 @@ finally:
     os.close(descriptor)
 PY
 """
-            self.operation(f"{name}-chunk-{index}", chunk_command)
+            self.state_operation(f"{name}-chunk-{index}", chunk_command)
         finalize = f"""set -eu
 umask 077
 base64 --decode {envelope_path}.b64 > {envelope_path}
 python3 /opt/ark-mcp/receive_config.py {shlex.join(["--instance-id", self.instance, "--envelope", envelope_path, "--key", keyfile, *arguments])}
 """
-        self.operation(name, finalize, timeout=timeout)
+        self.state_operation(name, finalize, timeout=timeout)
 
 
 def prepare_configuration(workspace: Workspace, args: argparse.Namespace) -> None:
@@ -416,7 +430,7 @@ def finish_deployment(workspace: Workspace, args: argparse.Namespace) -> None:
     guest.transfer(phase, payload, ["--kind", "config", "--digest", configuration_digest(payload)])
     guest.operation("docker-start", "set -eu\nsystemctl start docker.service\n", timeout=900)
     image_phase(workspace, guest, args, workspace.config["ark_mcp_image"])
-    guest.operation("activate", "set -eu\n/opt/ark-mcp/activate.sh\n", timeout=900)
+    guest.state_operation("activate", "set -eu\n/opt/ark-mcp/activate.sh\n", timeout=900)
     asyncio.run(verify_deployment(workspace))
 
 
@@ -469,6 +483,7 @@ def transfer_attempt(workspace: Workspace, prefix: str, *, retry_failed: bool) -
 
 async def verify_deployment(workspace: Workspace) -> None:
     from fastmcp import Client
+    from fastmcp.client.transports import StreamableHttpTransport
 
     journal = workspace.journal()
     pending_config = journal.get("config_update")
@@ -483,17 +498,26 @@ async def verify_deployment(workspace: Workspace) -> None:
         != "succeeded"
     ):
         raise ValueError("Image update is pending; resume it before verification.")
+    outputs = journal["outputs"]
+    endpoint = DeploymentEndpoint.from_outputs(outputs, workspace.config["public_hostname"])
+    with closing(Cloud(workspace.config["region"])) as cloud:
+        cloud.verify_instance(
+            outputs["instance_id"], outputs["state_volume"]["id"], workspace.config
+        )
+        cloud.verify_public_endpoint(outputs["instance_id"], endpoint.address, workspace.config)
+    endpoint.verify_dns()
+
     pending = journal.get("verification_pending")
     if pending is None:
         sequence = journal.get("verification_sequence", 0) + 1
         pending = {"sequence": sequence}
         journal.update(verification_sequence=sequence, verification_pending=pending)
         workspace.save_journal(journal)
-    url = journal["outputs"]["mcp_url"]
+    url = endpoint.url
     base = url.removesuffix("/mcp")
     token = read_private(workspace.path / "team.key").decode().strip()
     context = ssl.create_default_context()
-    with httpx.Client(verify=context, timeout=20) as probe:
+    with probe_client(endpoint, context) as probe:
         health = probe.get(base + "/health")
         health.raise_for_status()
         if health.json().get("status") != "healthy":
@@ -521,9 +545,10 @@ async def verify_deployment(workspace: Workspace) -> None:
         )
         if origin.status_code not in (400, 403):
             raise ValueError("Untrusted Origin was not rejected.")
+    factory = stream_client_factory(endpoint, context)
     async with (
-        Client(url, auth=token, verify=context) as first,
-        Client(url, auth=token, verify=context) as second,
+        Client(StreamableHttpTransport(url, auth=token, httpx_client_factory=factory)) as first,
+        Client(StreamableHttpTransport(url, auth=token, httpx_client_factory=factory)) as second,
     ):
         tools = {tool.name for tool in await first.list_tools()}
         if tools != {tool.name for tool in await second.list_tools()} or any(
@@ -587,6 +612,7 @@ async def verify_deployment(workspace: Workspace) -> None:
         phase="ready",
         verification={
             "https": True,
+            "endpoint_binding": True,
             "authentication": True,
             "shared_clients": True,
             "dry_run": "seedream_generate_image" in tools,
@@ -648,7 +674,7 @@ def update_deployment(workspace: Workspace, args: argparse.Namespace) -> None:
     guest = Guest(workspace, cloud, retry_failed=args.retry_failed)
     prefix = f"update-{journal['update']['sequence']}"
     image_phase(workspace, guest, args, args.image, prefix=prefix)
-    guest.operation(
+    guest.state_operation(
         prefix + "-recreate",
         shlex.join(["python3", "/opt/ark-mcp/update_image.py", "--image", args.image]),
         timeout=2400,

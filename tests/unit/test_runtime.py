@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import sqlite3
+import threading
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -317,6 +318,40 @@ async def test_budget_reservations_block_and_release(tmp_path: Path) -> None:
     second = await ledger.reserve(owner, CostEstimate(product="image", amount_usd=0.03))
     await ledger.commit(second)
     await ledger.close()
+
+
+async def test_cancelled_reservation_leaves_daily_capacity_available(tmp_path: Path) -> None:
+    ledger = BudgetLedger(tmp_path / "runtime.sqlite3", daily_limit_usd=0.10)
+    owner = AuthContext(principal_id="team", tenant_id="tenant")
+    estimate = CostEstimate(product="image", amount_usd=0.10)
+    inserting = asyncio.Event()
+    proceed = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def wait_before_insert(statement: str) -> None:
+        if "INSERT INTO budget_reservations" in statement and not proceed.is_set():
+            loop.call_soon_threadsafe(inserting.set)
+            proceed.wait(timeout=5)
+
+    ledger._connection.set_trace_callback(wait_before_insert)
+    pending = asyncio.create_task(ledger.reserve(owner, estimate))
+    try:
+        await asyncio.wait_for(inserting.wait(), timeout=5)
+        pending.cancel()
+        await asyncio.sleep(0)
+        proceed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+
+        next_reservation = await ledger.reserve(owner, estimate)
+        await ledger.commit(next_reservation)
+    finally:
+        proceed.set()
+        if not pending.done():
+            pending.cancel()
+            with suppress(asyncio.CancelledError):
+                await pending
+        await ledger.close()
 
 
 async def test_provider_limit_is_shared_across_principals() -> None:

@@ -39,9 +39,18 @@ in the same background worker, and preserves the original tool result inside
 `result.structured_content` when the job completes.
 
 A client that does negotiate the task extension may call the original tools
-with task metadata instead; that path is fully supported and unchanged. A
+with task metadata instead. A
 foreground call made directly to a required-task tool is still rejected before
 provider submission.
+
+Both entry paths share one admission budget of 32 retained jobs and 1 GiB of
+logical serialized inputs per server. Completed jobs can still count until the
+backend discards their inputs and execution records. Polling can extend input
+retention. An explicit capacity rejection happens before submission. Wait for
+capacity or use smaller inputs, such as a reference to already uploaded media.
+For timeouts or lost responses, reconcile existing jobs before submitting again.
+Size the Redis deployment separately for encoded copies, results and other
+backend overhead.
 
 The repository tests both paths with the locked FastMCP **4.1.8** runtime. The
 ordinary path is covered in-process, over a real subprocess stdio transport, and

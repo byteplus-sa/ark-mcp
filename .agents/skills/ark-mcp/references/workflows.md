@@ -331,6 +331,11 @@ is recorded but never blocked. Wait for the UTC rollover or raise the limit.
   and video (schema-enforced reviews via `response_format`, `json_retry=1`,
   `save_to` with `return_content="none"`), `seed_audio_understand` for audio
   reasoning, `speech_to_text` for word-level timings.
+- **Budget for Understanding before submission.** Both Understanding tools
+  reserve input and output cost before the completion request. Large media use
+  the model's input context for admission. Set `max_tokens` to the output size
+  the task needs, including reasoning. The server uses 32,768 when omitted and
+  settles the reservation against complete provider usage.
 - **Verify saved media before approval** (see the QA section).
 - **Persist before cleaning up.** Provider URLs expire (2 h Seed Audio 1.0, 24 h
   image/video); `gen_task_cancel_or_delete` removes retrievable outputs.

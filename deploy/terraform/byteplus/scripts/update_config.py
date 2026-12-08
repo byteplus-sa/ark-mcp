@@ -20,17 +20,9 @@ if TYPE_CHECKING:
 
 
 def read_private(path: Path, expected_uid: int) -> bytes:
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(descriptor, "rb") as stream:
-        metadata = os.fstat(stream.fileno())
-        if (
-            not stat.S_ISREG(metadata.st_mode)
-            or metadata.st_uid != expected_uid
-            or stat.S_IMODE(metadata.st_mode) != 0o600
-            or metadata.st_size > 65536
-        ):
-            raise ValueError("Configuration transaction files must be protected regular files.")
-        return stream.read(65537)
+    from check_env import read_private as read_host_file
+
+    return read_host_file(path, expected_uid)
 
 
 def write_private(path: Path, content: bytes, expected_uid: int) -> None:
@@ -69,13 +61,9 @@ def cleanup_temporaries(directory: Path, expected_uid: int) -> None:
 
 @contextmanager
 def transaction_lock(directory: Path, expected_uid: int) -> Iterator[None]:
-    metadata = directory.lstat()
-    if (
-        not stat.S_ISDIR(metadata.st_mode)
-        or metadata.st_uid != expected_uid
-        or stat.S_IMODE(metadata.st_mode) != 0o700
-    ):
-        raise ValueError("Provider configuration directory must be protected.")
+    from check_env import require_private_directory
+
+    require_private_directory(directory, expected_uid)
     descriptor = os.open(
         directory / ".provider-update.lock",
         os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
@@ -118,6 +106,16 @@ def cleanup_transaction(
     receive_config.sync_directory(directory)
 
 
+def validate_reference(previous_digest: str, next_digest: str, operation: str) -> None:
+    if (
+        not re.fullmatch(r"[a-f0-9]{64}", previous_digest)
+        or not re.fullmatch(r"[a-f0-9]{64}", next_digest)
+        or not re.fullmatch(r"config-[0-9]+-[0-9]+", operation)
+        or len(operation) > 80
+    ):
+        raise ValueError("Provider transaction reference is invalid.")
+
+
 def inspect_transaction(
     previous_digest: str,
     next_digest: str,
@@ -127,13 +125,10 @@ def inspect_transaction(
     expected_uid: int = 0,
 ) -> dict[str, str]:
     """Return only a reconciled host transaction status, never configuration values."""
-    if (
-        not re.fullmatch(r"[a-f0-9]{64}", previous_digest)
-        or not re.fullmatch(r"[a-f0-9]{64}", next_digest)
-        or not re.fullmatch(r"config-[0-9]+-[0-9]+", operation)
-        or len(operation) > 80
-    ):
-        raise ValueError("Provider transaction reference is invalid.")
+    from prepare_state import verify_mounted
+
+    validate_reference(previous_digest, next_digest, operation)
+    verify_mounted()
     with transaction_lock(env.parent, expected_uid):
         return _inspect_transaction(previous_digest, next_digest, operation, env, expected_uid)
 
@@ -190,15 +185,12 @@ def update(
     expected_uid: int = 0,
 ) -> None:
     """Recover an exact transaction; never change shared auth, storage, or job secrets."""
-    if (
-        not re.fullmatch(r"[a-f0-9]{64}", previous_digest)
-        or not re.fullmatch(r"[a-f0-9]{64}", next_digest)
-        or not re.fullmatch(r"config-[0-9]+-[0-9]+", operation)
-        or len(operation) > 80
-        or len(payload) > 65536
-        or digest(payload) != next_digest
-    ):
-        raise ValueError("Provider transaction identity, size or digest is invalid.")
+    from prepare_state import verify_mounted
+
+    validate_reference(previous_digest, next_digest, operation)
+    if len(payload) > 65536 or digest(payload) != next_digest:
+        raise ValueError("Provider payload size or digest is invalid.")
+    verify_mounted()
     with transaction_lock(env.parent, expected_uid):
         _update(payload, previous_digest, next_digest, operation, env, compose, expected_uid)
 
@@ -214,6 +206,7 @@ def _update(
 ) -> None:
     import check_env
     import receive_config
+    from prepare_state import verify_mounted
 
     directory = env.parent
     marker = directory / f".{operation}.json"
@@ -251,19 +244,17 @@ def _update(
     try:
         proposed = check_env.load_environment(candidate, expected_uid=expected_uid)
         check_env.validate_environment(proposed)
-        if not transaction:
-            original_values = check_env.load_environment(env, expected_uid=expected_uid)
-            check_env.validate_environment(original_values)
-        else:
-            original_values = check_env.load_environment(backup, expected_uid=expected_uid)
-            check_env.validate_environment(original_values)
+        original_values = check_env.load_environment(
+            backup if transaction else env, expected_uid=expected_uid
+        )
+        check_env.validate_environment(original_values)
         if {key: value for key, value in proposed.items() if key not in check_env.PRODUCT_KEYS} != {
             key: value
             for key, value in original_values.items()
             if key not in check_env.PRODUCT_KEYS
         }:
             raise ValueError("Only provider API keys may change in this transaction.")
-        subprocess.run(["mountpoint", "-q", "/srv/ark-mcp"], capture_output=True, check=True)
+        verify_mounted()
         if not transaction:
             write_private(backup, original, expected_uid)
             transaction = {**expected, "status": "pending"}
@@ -289,26 +280,31 @@ def _update(
             )
             subprocess.run(recreate, capture_output=True, check=True, timeout=960)
         except BaseException:
+            verify_mounted()
             try:
                 write_private(env, original, expected_uid)
                 receive_config.receipt(directory, previous_digest)
                 subprocess.run(recreate, capture_output=True, check=True, timeout=960)
             except BaseException:
+                verify_mounted()
                 transaction["status"] = "recovery_failed"
                 write_private(marker, json.dumps(transaction).encode(), expected_uid)
                 raise ValueError(
                     "Provider update and recovery failed; preserve evidence and inspect MCP health."
                 ) from None
+            verify_mounted()
             transaction["status"] = "rolled_back"
             write_private(marker, json.dumps(transaction).encode(), expected_uid)
             cleanup_transaction(directory, operation, previous_digest, next_digest, expected_uid)
             raise ValueError(
                 "Provider update failed; prior configuration and application restored."
             ) from None
+        verify_mounted()
         transaction["status"] = "applied"
         write_private(marker, json.dumps(transaction).encode(), expected_uid)
         cleanup_transaction(directory, operation, previous_digest, next_digest, expected_uid)
     finally:
+        verify_mounted()
         candidate.unlink(missing_ok=True)
         receive_config.sync_directory(directory)
 
@@ -324,7 +320,6 @@ def main() -> int:
     args = parser.parse_args()
     if os.getuid() != 0:
         raise ValueError("Root execution required.")
-    subprocess.run(["mountpoint", "-q", "/srv/ark-mcp"], capture_output=True, check=True)
     print(json.dumps(inspect_transaction(args.previous_digest, args.digest, args.operation)))
     return 0
 

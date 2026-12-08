@@ -41,6 +41,7 @@ Client workflows live in
 | Registry and FastMCP adapter | `src/ark_mcp/background_jobs.py` |
 | Public models | `src/ark_mcp/domain/background_jobs.py` |
 | Ownership and replay guard | `src/ark_mcp/security/tasks.py` |
+| Queue admission | `src/ark_mcp/security/task_admission.py` |
 | Registration | `src/ark_mcp/tools/_catalog.py` (static catalog), `src/ark_mcp/server.py` (`register_tools`, `_task_config`, `_task_handler`) |
 
 ## Lifecycle
@@ -67,6 +68,23 @@ sequenceDiagram
         J-->>C: working, or terminal result
     end
 ```
+
+### Admission and retention
+
+The ordinary and native submission paths share a single-server admission gate.
+Before persisting a new task, the gate checks a ceiling of 32 logical retained
+jobs and 1 GiB of serialized input. It counts existing backend data, including
+jobs created before a restart. The original serialized arguments count once
+per logical task. When those arguments expire before Docket discards an
+execution, any remaining serialized execution input counts toward the limit.
+Completed and cancelled jobs can continue to use capacity while the backend
+retains their data, and polling may extend argument retention. Result retrieval
+and cancellation remain available when admission is full.
+
+If the server cannot verify capacity, it rejects submission before enqueueing.
+A capacity rejection can be retried once data expires or with smaller inputs.
+The input budget leaves Redis allocation for encoded copies, results and
+backend overhead to the deployment. Run a single Ark server on a given queue.
 
 ## Tool contracts
 

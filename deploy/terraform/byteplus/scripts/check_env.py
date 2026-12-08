@@ -16,18 +16,48 @@ PRODUCT_KEYS = (
 )
 
 
-def load_environment(path: Path, *, expected_uid: int = 0) -> dict[str, str]:
+def require_private_directory(path: Path, expected_uid: int) -> None:
+    metadata = path.lstat()
+    if (
+        not stat.S_ISDIR(metadata.st_mode)
+        or metadata.st_uid != expected_uid
+        or stat.S_IMODE(metadata.st_mode) != 0o700
+    ):
+        raise ValueError("Expected a root-owned directory with mode 0700.")
+
+
+def open_private(path: Path, expected_uid: int, limit: int, *, single_link: bool = False) -> int:
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(descriptor, encoding="utf-8") as stream:
-        metadata = os.fstat(stream.fileno())
+    try:
+        metadata = os.fstat(descriptor)
         if (
             not stat.S_ISREG(metadata.st_mode)
             or stat.S_IMODE(metadata.st_mode) != 0o600
             or metadata.st_uid != expected_uid
+            or metadata.st_size > limit
+            or (single_link and metadata.st_nlink != 1)
         ):
-            raise ValueError("The .env must be a root-owned regular file with mode 0600.")
-        if metadata.st_size > 65536:
-            raise ValueError("The .env exceeds 64 KiB.")
+            raise ValueError("Expected a bounded root-owned regular file with mode 0600.")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def read_private(
+    path: Path, expected_uid: int, limit: int = 65536, *, single_link: bool = False
+) -> bytes:
+    with os.fdopen(
+        open_private(path, expected_uid, limit, single_link=single_link), "rb"
+    ) as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("Private input exceeds its maximum size.")
+    return data
+
+
+def load_environment(path: Path, *, expected_uid: int = 0) -> dict[str, str]:
+    with os.fdopen(open_private(path, expected_uid, 65536), encoding="utf-8") as stream:
         values: dict[str, str] = {}
         for line in stream:
             line = line.strip()

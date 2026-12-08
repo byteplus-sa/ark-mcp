@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import ssl
 import subprocess
 import sys
 from pathlib import Path
@@ -12,8 +13,9 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx2
 import pytest
-from scripts.byteplus_deploy import cli
+from scripts.byteplus_deploy import cli, endpoint
 from scripts.byteplus_deploy.workspace import ROOT, Workspace, atomic_private
 
 IMAGE = "ghcr.io/example/ark-mcp@sha256:" + "a" * 64
@@ -30,6 +32,7 @@ def workspace(tmp_path: Path) -> Workspace:
             "instance_type": "ecs.c3i.large",
             "key_pair_name": "demo-public-key",
             "ark_mcp_image": IMAGE,
+            "public_hostname": "mcp.team.test",
         },
     )
     journal = result.journal()
@@ -39,6 +42,7 @@ def workspace(tmp_path: Path) -> Workspace:
         outputs={
             "instance_id": "i-demo",
             "state_volume": {"id": "vol-demo"},
+            "public_ip": "203.0.113.20",
             "public_hostname": "mcp.team.test",
             "mcp_url": "https://mcp.team.test/mcp",
         },
@@ -62,6 +66,26 @@ class FakeCloud:
     def get_result(self, instance: str, invocation: str) -> dict[str, Any]:
         assert instance == "i-demo" and invocation == "ivk-demo"
         return self.results.pop(0)
+
+
+def test_state_operation_binds_new_commands_and_keeps_legacy_invocation(
+    workspace: Workspace,
+) -> None:
+    command = "true"
+    journal = workspace.journal()
+    journal["operations"]["legacy"] = {
+        "status": "working",
+        "id": "ivk-demo",
+        "command_sha256": hashlib.sha256(command.encode()).hexdigest(),
+    }
+    workspace.save_journal(journal)
+    cloud = FakeCloud()
+    guest = cli.Guest(workspace, cloud)  # type: ignore[arg-type]
+    assert guest.state_operation("legacy", command) == "safe"
+    assert cloud.calls == []
+    cloud.results.append({"status": "succeeded", "output": "safe", "exit_code": 0})
+    assert guest.state_operation("new", command) == "safe"
+    assert cloud.calls == ["set -eu\npython3 /opt/ark-mcp/prepare_state.py --verify-mounted\ntrue"]
 
 
 def test_ambiguous_guest_acceptance_never_replays(workspace: Workspace) -> None:
@@ -220,7 +244,9 @@ def test_update_sequence_preserves_infrastructure_and_secrets(
     operations = []
     cloud = SimpleNamespace(verify_instance=lambda *args: None)
     monkeypatch.setattr(cli, "Cloud", lambda *args: cloud)
-    guest = SimpleNamespace(operation=lambda *args, **kwargs: operations.append((args, kwargs)))
+    guest = SimpleNamespace(
+        state_operation=lambda *args, **kwargs: operations.append((args, kwargs))
+    )
     monkeypatch.setattr(cli, "Guest", lambda *args, **kwargs: guest)
     monkeypatch.setattr(cli, "image_phase", lambda *args, **kwargs: None)
     monkeypatch.setattr(cli, "verify_deployment", AsyncMock())
@@ -371,6 +397,7 @@ def test_initial_flow_starts_guarded_docker_before_pull(
     cloud = SimpleNamespace(verify_instance=lambda *args: calls.append("identity"))
     guest = SimpleNamespace(
         operation=lambda name, *args, **kwargs: calls.append(name),
+        state_operation=lambda name, *args, **kwargs: calls.append(name),
         transfer=lambda *args: calls.append("configuration"),
     )
     monkeypatch.setattr(cli, "Cloud", lambda *args: cloud)
@@ -381,6 +408,56 @@ def test_initial_flow_starts_guarded_docker_before_pull(
         workspace, argparse.Namespace(retry_failed=False, provider_env_file=provider)
     )
     assert calls == ["identity", "prepare", "configuration", "docker-start", "pull", "activate"]
+
+
+@pytest.mark.asyncio
+async def test_verification_clients_use_verified_address_and_tls_identity(
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = endpoint.DeploymentEndpoint.from_outputs(
+        workspace.journal()["outputs"], "mcp.team.test"
+    )
+    seen: list[httpx2.Request] = []
+
+    def reply(_transport: object, request: httpx2.Request) -> httpx2.Response:
+        assert request.read() == b""
+        seen.append(request)
+        return httpx2.Response(200)
+
+    async def async_reply(_transport: object, request: httpx2.Request) -> httpx2.Response:
+        assert await request.aread() == b"synthetic initialization"
+        seen.append(request)
+        return httpx2.Response(200)
+
+    monkeypatch.setattr(httpx2.HTTPTransport, "handle_request", reply)
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", async_reply)
+    context = ssl.create_default_context()
+    with endpoint.probe_client(target, context) as probe:
+        assert probe.get("https://mcp.team.test/health").status_code == 200
+    async with endpoint.stream_client_factory(target, context)(follow_redirects=True) as mcp:
+        assert (await mcp.post(target.url, content=b"synthetic initialization")).status_code == 200
+    assert [request.url.path for request in seen] == ["/health", "/mcp"]
+    assert all(request.url.host == "203.0.113.20" for request in seen)
+    assert all(request.headers["Host"] == "mcp.team.test" for request in seen)
+    assert all(request.extensions["sni_hostname"] == "mcp.team.test" for request in seen)
+
+
+def test_verify_checks_control_plane_before_loading_team_key(
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def reject(*_args: object) -> None:
+        raise ValueError("EIP association changed.")
+
+    cloud = SimpleNamespace(
+        verify_instance=lambda *_args: None,
+        verify_public_endpoint=reject,
+        close=lambda: None,
+    )
+    monkeypatch.setattr(cli, "Cloud", lambda _region: cloud)
+    monkeypatch.setattr(cli, "read_private", lambda _path: pytest.fail("Unexpected team key read"))
+    with pytest.raises(ValueError, match="EIP association"):
+        cli.asyncio.run(cli.verify_deployment(workspace))
+    assert "verification_pending" not in workspace.journal()
 
 
 def test_verification_rounds_submit_fresh_nonbillable_jobs(
@@ -437,7 +514,14 @@ def test_verification_rounds_submit_fresh_nonbillable_jobs(
                 )
             return SimpleNamespace(structured_content={})
 
-    monkeypatch.setattr(cli.httpx, "Client", lambda **kwargs: Probe())
+    cloud = SimpleNamespace(
+        verify_instance=lambda *_args: None,
+        verify_public_endpoint=lambda *_args: None,
+        close=lambda: None,
+    )
+    monkeypatch.setattr(cli, "Cloud", lambda _region: cloud)
+    monkeypatch.setattr(endpoint.DeploymentEndpoint, "verify_dns", lambda _endpoint: None)
+    monkeypatch.setattr(cli, "probe_client", lambda *_args: Probe())
     monkeypatch.setattr(fastmcp, "Client", Client)
     cli.asyncio.run(cli.verify_deployment(workspace))
     cli.asyncio.run(cli.verify_deployment(workspace))

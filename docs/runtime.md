@@ -175,7 +175,8 @@ Three-state lifecycle: `reserved` → `committed` (charged) **or**
   it, increments `ark_mcp_budget_rejections_total{product}` and raises
   `BudgetExceededError` **before** the provider is called. Otherwise inserts
   a `reserved` row and returns a `BudgetReservation`.
-- `commit(reservation)` — marks the row `committed`.
+- `commit(reservation, amount_usd=None)` — marks the row `committed` and
+  replaces the estimate when complete provider usage is available.
 - `release(reservation)` — marks the row `released`.
 
 | Env var | Default | Behavior |
@@ -191,7 +192,12 @@ one team-wide cap. Rotating the MCP key does not reset the budget history.
 The estimator behind the daily budget and the cost log. Image and understanding
 estimates use fresh, recognized prices from the ModelArk pricing catalog when
 available; unmatched models, unsupported units, and other products use built-in
-rates.
+rates. Understanding reserves input and output before dispatch. Text estimates
+use UTF-8 length plus protocol overhead, and requests with media reserve the
+bound model's input context because the provider tokenizes media after fetching
+it. Omitted output limits use the 32,768-token server cap. Complete provider
+usage replaces the estimate on success. If usage is missing or inconsistent,
+the reservation remains charged at the estimate.
 
 For Seedream 5.5 custom sizes above 4,624,220 requested pixels, the dry-run
 estimate and daily budget use the published high-resolution rate of $0.079
@@ -229,7 +235,7 @@ server was constructed with explicit settings instead of environment defaults.
 | `product` | Formula |
 |---|---|
 | `"image"` | Live: `variations * ToICompletion` price per piece. Built-in: `variations * 0.03`. Rounded to 4 decimals |
-| `"understanding"` | Live: `InferencePrompt` and `InferenceCompletion` per-K-token prices scaled to millions of tokens. Built-in: the per-Mtok constants. Uses `prompt_tokens` and `max_tokens` |
+| `"understanding"` | Live: `InferencePrompt` and `InferenceCompletion` per-K-token prices scaled to millions of tokens. Built-in: the per-Mtok constants. Uses `prompt_tokens` and `max_tokens`, rounded up to one micro-dollar |
 | `"audio"` | `round(variations * max(duration_seconds, 10) * 0.0031, 2)` — **floor of 10 seconds per variation** |
 | `"tts"` | `round(characters * 20 / 1000000, 6)` for one synthesis; counts the supplied text or complete SSML, not inferred audio duration |
 | `"video"` | `round(variations * 0.07, 2)` (Seedance 2.5 uses `0.35`); live video prices are token-based and not yet used |
@@ -352,17 +358,18 @@ Outcome handling:
 
 | Outcome | Budget action |
 |---|---|
-| Success | `commit` (charged) |
+| Success | `commit` at the measured amount when supplied, otherwise at the estimate |
 | `ProviderError` with `ambiguous_completion` | `commit` (treats as billable — may have succeeded) |
 | `ProviderError` with `code="TIMEOUT"` (any, including retryable read timeouts) | `commit` (a timed-out completion may still have consumed billable tokens) |
 | Other `ProviderError` | `release` |
 | Cancellation after the provider slot was acquired (call dispatched) | `commit` (outcome unknown) |
+| Cancellation while the SQLite reservation is running | Wait for the transaction to settle and release any reservation it created |
 | Cancellation while still waiting for a limiter slot | `release` |
 | Any other exception | `release` |
 
-In all error cases the exception is re-raised. The commit/release on
-cancellation is shielded, so a cancelled call never leaves a dangling
-reservation.
+In all error cases the exception is re-raised. SQLite work stays serialized
+through cancellation and settlement, including compensation before a provider
+call starts.
 
 ## Error taxonomy
 

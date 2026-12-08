@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
@@ -34,6 +35,8 @@ from ark_mcp.security.auth_context import AuthContext, PrincipalContext
 from ark_mcp.security.safe_downloader import SafeDownloader
 
 if TYPE_CHECKING:
+    from collections.abc import Coroutine
+
     from fastmcp import Context, FastMCP
 
     from ark_mcp.artifacts.store import ArtifactStore
@@ -61,7 +64,22 @@ async def _offload[T](func: Callable[..., T], *args: Any) -> T:
     return await asyncio.to_thread(func, *args)
 
 
-async def _run_locked[T](lock: asyncio.Lock, func: Callable[[], T]) -> T:
+async def _settle_worker[T](worker: asyncio.Task[T]) -> T:
+    """Wait for a worker even if the caller receives another cancellation."""
+    while not worker.done():
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            continue
+    return worker.result()
+
+
+async def _run_locked[T](
+    lock: asyncio.Lock,
+    func: Callable[[], T],
+    *,
+    on_cancel: Callable[[T], None] | None = None,
+) -> T:
     """Run a synchronous closure off the loop while holding ``lock``.
 
     The lock serializes access to a store's ``sqlite3.Connection``, and
@@ -69,7 +87,19 @@ async def _run_locked[T](lock: asyncio.Lock, func: Callable[[], T]) -> T:
     loop so a slow commit cannot block unrelated MCP requests.
     """
     async with lock:
-        return await _offload(func)
+        worker = asyncio.create_task(_offload(func))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            # Cancelling the await does not stop an in-flight SQLite operation.
+            # Keep exclusive ownership through its result and any compensation.
+            try:
+                updated = await _settle_worker(worker)
+                if on_cancel is not None:
+                    await _settle_worker(asyncio.create_task(_offload(on_cancel, updated)))
+            except Exception:
+                log_warning("sqlite_cancellation_settlement_failed")
+            raise
 
 
 class ProviderLimiters:
@@ -763,72 +793,81 @@ class BudgetLedger:
         usage_date = datetime.now(UTC).date()
 
         def _run() -> int:
-            row = self._connection.execute(
-                """
-                SELECT COALESCE(SUM(amount_usd), 0) FROM budget_reservations
-                WHERE usage_date = ? AND principal_id = ? AND tenant_id = ?
-                  AND status IN ('reserved', 'committed')
-                """,
-                (usage_date.isoformat(), owner.principal_id, owner.tenant_id),
-            ).fetchone()
-            current = float(row[0]) if row is not None else 0.0
-            if (
-                self._daily_limit_usd is not None
-                and current + estimate.amount_usd > self._daily_limit_usd
-            ):
-                BUDGET_REJECTIONS.labels(product=estimate.product).inc()
-                log_warning(
-                    "budget_rejected",
-                    product=estimate.product,
-                    amount_usd=round(estimate.amount_usd, 6),
-                    current_usd=round(current, 6),
-                    daily_limit_usd=self._daily_limit_usd,
-                    principal_id=owner.principal_id,
+            with self._connection:
+                self._connection.execute("BEGIN IMMEDIATE")
+                row = self._connection.execute(
+                    """
+                    SELECT COALESCE(SUM(amount_usd), 0) FROM budget_reservations
+                    WHERE usage_date = ? AND principal_id = ? AND tenant_id = ?
+                      AND status IN ('reserved', 'committed')
+                    """,
+                    (usage_date.isoformat(), owner.principal_id, owner.tenant_id),
+                ).fetchone()
+                current = float(row[0]) if row is not None else 0.0
+                if (
+                    self._daily_limit_usd is not None
+                    and current + estimate.amount_usd > self._daily_limit_usd
+                ):
+                    BUDGET_REJECTIONS.labels(product=estimate.product).inc()
+                    log_warning(
+                        "budget_rejected",
+                        product=estimate.product,
+                        amount_usd=round(estimate.amount_usd, 6),
+                        current_usd=round(current, 6),
+                        daily_limit_usd=self._daily_limit_usd,
+                        principal_id=owner.principal_id,
+                    )
+                    raise BudgetExceededError(
+                        f"Daily budget of ${self._daily_limit_usd:.2f} would be exceeded."
+                    )
+                cursor = self._connection.execute(
+                    """
+                    INSERT INTO budget_reservations(
+                        usage_date, principal_id, tenant_id, product, amount_usd, status
+                    ) VALUES (?, ?, ?, ?, ?, 'reserved')
+                    """,
+                    (
+                        usage_date.isoformat(),
+                        owner.principal_id,
+                        owner.tenant_id,
+                        estimate.product,
+                        estimate.amount_usd,
+                    ),
                 )
-                raise BudgetExceededError(
-                    f"Daily budget of ${self._daily_limit_usd:.2f} would be exceeded."
-                )
-            cursor = self._connection.execute(
-                """
-                INSERT INTO budget_reservations(
-                    usage_date, principal_id, tenant_id, product, amount_usd, status
-                ) VALUES (?, ?, ?, ?, ?, 'reserved')
-                """,
-                (
-                    usage_date.isoformat(),
-                    owner.principal_id,
-                    owner.tenant_id,
-                    estimate.product,
-                    estimate.amount_usd,
-                ),
-            )
-            self._connection.commit()
-            if cursor.lastrowid is None:
-                raise RuntimeError("Budget reservation did not return an ID.")
-            return cursor.lastrowid
+                if cursor.lastrowid is None:
+                    raise RuntimeError("Budget reservation did not return an ID.")
+                return cursor.lastrowid
 
-        reservation_id = await _run_locked(self._lock, _run)
+        reservation_id = await _run_locked(
+            self._lock, _run, on_cancel=lambda row_id: self._settle(row_id, "released")
+        )
         return BudgetReservation(reservation_id, owner, estimate, usage_date)
 
-    async def commit(self, reservation: BudgetReservation) -> None:
-        await self._set_status(reservation, "committed")
+    async def commit(
+        self, reservation: BudgetReservation, *, amount_usd: float | None = None
+    ) -> None:
+        await _run_locked(
+            self._lock, lambda: self._settle(reservation.reservation_id, "committed", amount_usd)
+        )
 
     async def release(self, reservation: BudgetReservation) -> None:
-        await self._set_status(reservation, "released")
+        await _run_locked(self._lock, lambda: self._settle(reservation.reservation_id, "released"))
 
-    async def _set_status(
+    def _settle(
         self,
-        reservation: BudgetReservation,
+        reservation_id: int,
         status: Literal["committed", "released"],
+        amount_usd: float | None = None,
     ) -> None:
-        def _run() -> None:
+        with self._connection:
             self._connection.execute(
-                "UPDATE budget_reservations SET status = ? WHERE id = ?",
-                (status, reservation.reservation_id),
+                """
+                UPDATE budget_reservations
+                SET status = ?, amount_usd = COALESCE(?, amount_usd)
+                WHERE id = ? AND status = 'reserved'
+                """,
+                (status, amount_usd, reservation_id),
             )
-            self._connection.commit()
-
-        await _run_locked(self._lock, _run)
 
     async def prune(self, max_age_days: int) -> int:
         cutoff = (datetime.now(UTC) - timedelta(days=max_age_days)).date().isoformat()
@@ -978,13 +1017,15 @@ async def billed_provider_slot(
     provider: ProviderKey,
     product: str,
     estimated_cost_usd: float,
-) -> AsyncIterator[None]:
+) -> AsyncIterator[Callable[[float], None]]:
     """Reserve budget and acquire shared limits around one billable call.
 
     The reservation is committed when the call succeeds, when the provider
     error is ambiguous, or when it is a ``TIMEOUT`` (a timed-out completion may
     still have consumed billable tokens). It is released for other errors.
-    On cancellation it is committed if the provider call had already started
+    The yielded callback records a measured amount for a successful call.
+    Without a measured amount, the estimate remains charged. On cancellation,
+    the reservation is committed if the provider call had already started
     (the outcome is unknown) and released if the call was still waiting for a
     limiter slot, so a cancelled call never leaves a dangling reservation.
     """
@@ -995,28 +1036,53 @@ async def billed_provider_slot(
         CostEstimate(product=product, amount_usd=estimated_cost_usd),
     )
     dispatched = False
+    measured_amount: float | None = None
+
+    def record_cost(amount_usd: float) -> None:
+        nonlocal measured_amount
+        if math.isfinite(amount_usd) and amount_usd >= 0:
+            measured_amount = amount_usd
+
     try:
         async with runtime.provider_limiters.acquire(provider, owner):
             dispatched = True
-            yield
+            yield record_cost
     except ProviderError as exc:
         if exc.ambiguous_completion or exc.code == "TIMEOUT":
-            await runtime.budget_ledger.commit(reservation)
+            await _finish_budget_operation(runtime.budget_ledger.commit(reservation))
         else:
-            await runtime.budget_ledger.release(reservation)
+            await _finish_budget_operation(runtime.budget_ledger.release(reservation))
         raise
     except asyncio.CancelledError:
         with suppress(Exception):
             if dispatched:
-                await asyncio.shield(runtime.budget_ledger.commit(reservation))
+                await _finish_budget_operation(runtime.budget_ledger.commit(reservation))
             else:
-                await asyncio.shield(runtime.budget_ledger.release(reservation))
+                await _finish_budget_operation(runtime.budget_ledger.release(reservation))
         raise
     except Exception:
-        await runtime.budget_ledger.release(reservation)
+        await _finish_budget_operation(runtime.budget_ledger.release(reservation))
         raise
     else:
-        await runtime.budget_ledger.commit(reservation)
+        if measured_amount is None:
+            await _finish_budget_operation(runtime.budget_ledger.commit(reservation))
+        else:
+            await _finish_budget_operation(
+                runtime.budget_ledger.commit(reservation, amount_usd=measured_amount)
+            )
+
+
+async def _finish_budget_operation(operation: Coroutine[Any, Any, None]) -> None:
+    """Settle a reservation even if cancellation arrives before the SQLite lock."""
+    worker = asyncio.create_task(operation)
+    try:
+        await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        try:
+            await _settle_worker(worker)
+        except Exception:
+            log_warning("budget_finalization_failed_during_cancellation")
+        raise
 
 
 async def _state_sweeper(runtime: RuntimeServices, settings: Settings) -> None:

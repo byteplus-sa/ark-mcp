@@ -59,8 +59,15 @@ run "dedicated_network" {
     error_message = "Use the pinned image with shared-key HTTP authentication."
   }
   assert {
-    condition     = contains(keys(yamldecode(local.bootstrap_files["/opt/ark-mcp/helpers.yaml"].content)), "generate_mcp_key.py") && strcontains(local.environment_example, "MCP_API_KEY_SHA256=\n")
+    condition     = contains(keys(local.bootstrap_files), "/opt/ark-mcp/generate_mcp_key.py") && strcontains(local.environment_example, "MCP_API_KEY_SHA256=\n")
     error_message = "Include key generation but never generate or store keys in Terraform."
+  }
+  assert {
+    condition = alltrue([
+      for name in ["check_env.py", "prepare_state.py", "receive_config.py", "update_image.py", "update_config.py", "generate_mcp_key.py"] :
+      local.bootstrap_files["/opt/ark-mcp/${name}"].permissions == "0700"
+    ])
+    error_message = "Each expected Python helper must be installed with root-only permissions."
   }
   assert {
     condition     = alltrue([for name, volume in local.compose.volumes : volume.driver_opts.device == "/srv/ark-mcp/${name}"])
@@ -169,7 +176,20 @@ run "generic_hostname" {
   }
   assert {
     condition     = length(base64gzip(local.cloud_init)) <= 16384
-    error_message = "Compressed helper archive must fit ECS user-data limits."
+    error_message = "Compressed host bootstrap must fit ECS user-data limits."
+  }
+}
+
+run "long_hostname_and_bucket" {
+  command = plan
+  variables {
+    public_hostname = "ark-mcp.media-generation.platform-tools.data-infrastructure.production.asia-pacific.southeast-asia.example.net"
+    tos_bucket_name = "ark-mcp-analytics-southeast-asia-production-team-artifacts-data"
+    ark_mcp_image   = "ghcr.io/byteplus-sa/ark-mcp@sha256:${sha256("mock-only-image-not-for-deployment")}"
+  }
+  assert {
+    condition     = length(base64gzip(local.cloud_init)) <= 16384
+    error_message = "Compressed host bootstrap must fit ECS limits with a long hostname and 63-character bucket."
   }
 }
 

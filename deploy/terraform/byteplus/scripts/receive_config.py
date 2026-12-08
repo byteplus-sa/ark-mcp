@@ -8,7 +8,6 @@ import hashlib
 import json
 import os
 import re
-import stat
 import subprocess
 import tempfile
 from pathlib import Path
@@ -30,41 +29,20 @@ def sync_directory(path: Path) -> None:
 
 
 def cleanup_transfer(directory: Path, *, expected_uid: int = 0) -> None:
+    from check_env import open_private, require_private_directory
+
     if directory.parent != CONFIG or not re.fullmatch(r"\.transfer-[a-f0-9]{24}", directory.name):
         raise ValueError("Transfer cleanup requires an exact managed directory.")
-    parent = CONFIG.lstat()
-    if (
-        not stat.S_ISDIR(parent.st_mode)
-        or parent.st_uid != expected_uid
-        or stat.S_IMODE(parent.st_mode) != 0o700
-    ):
-        raise ValueError("Transfer configuration directory is not protected.")
+    require_private_directory(CONFIG, expected_uid)
     if not directory.exists() and not directory.is_symlink():
         sync_directory(CONFIG)
         return
-    metadata = directory.lstat()
-    if (
-        not stat.S_ISDIR(metadata.st_mode)
-        or metadata.st_uid != expected_uid
-        or stat.S_IMODE(metadata.st_mode) != 0o700
-    ):
-        raise ValueError("Transfer directory is not protected.")
+    require_private_directory(directory, expected_uid)
     files = list(directory.iterdir())
     for path in files:
         if path.name not in {"key.pem", "envelope.json", "envelope.json.b64"}:
             raise ValueError("Unexpected transfer evidence; refusing cleanup.")
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        try:
-            metadata = os.fstat(descriptor)
-            if (
-                not stat.S_ISREG(metadata.st_mode)
-                or metadata.st_uid != expected_uid
-                or stat.S_IMODE(metadata.st_mode) != 0o600
-                or metadata.st_size > 262144
-            ):
-                raise ValueError("Transfer evidence is not a protected bounded regular file.")
-        finally:
-            os.close(descriptor)
+        os.close(open_private(path, expected_uid, 262144))
     for path in files:
         path.unlink(missing_ok=True)
     sync_directory(directory)
@@ -89,20 +67,12 @@ def receipt(directory: Path, digest: str) -> None:
 
 
 def existing_matches(path: Path, digest: str, *, expected_uid: int = 0) -> bool:
+    from check_env import read_private
+
     if not path.exists() and not path.is_symlink():
         return False
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(descriptor, "rb") as stream:
-        metadata = os.fstat(stream.fileno())
-        if (
-            not stat.S_ISREG(metadata.st_mode)
-            or metadata.st_uid != expected_uid
-            or stat.S_IMODE(metadata.st_mode) != 0o600
-            or metadata.st_size > 65536
-        ):
-            raise ValueError("Existing configuration is not a protected regular file.")
-        if hashlib.sha256(stream.read()).hexdigest() != digest:
-            raise ValueError("Existing configuration differs; refusing overwrite or key rotation.")
+    if hashlib.sha256(read_private(path, expected_uid)).hexdigest() != digest:
+        raise ValueError("Existing configuration differs; refusing overwrite or key rotation.")
     return True
 
 
@@ -140,13 +110,7 @@ def install(payload: bytes, digest: str, *, expected_uid: int = 0) -> None:
     check_env.validate_environment(values)
     directory = CONFIG
     directory.mkdir(mode=0o700, exist_ok=True)
-    metadata = directory.lstat()
-    if (
-        not stat.S_ISDIR(metadata.st_mode)
-        or metadata.st_uid != expected_uid
-        or stat.S_IMODE(metadata.st_mode) != 0o700
-    ):
-        raise ValueError("Configuration directory must be root-owned mode-0700.")
+    check_env.require_private_directory(directory, expected_uid)
     target = directory / ".env"
     if existing_matches(target, digest, expected_uid=expected_uid):
         check_env.validate_environment(
@@ -212,6 +176,8 @@ def pull_image(payload: bytes, image: str) -> None:
 
 
 def main() -> int:
+    from prepare_state import verify_mounted
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--cleanup-transfer", type=Path)
     parser.add_argument("--instance-id")
@@ -225,7 +191,7 @@ def main() -> int:
     args = parser.parse_args()
     if os.getuid() != 0:
         raise ValueError("Root execution required.")
-    subprocess.run(["mountpoint", "-q", "/srv/ark-mcp"], check=True)
+    verify_mounted()
     if args.cleanup_transfer is not None:
         cleanup_transfer(args.cleanup_transfer)
         print(json.dumps({"transfer": "cleaned"}))
@@ -267,6 +233,7 @@ def main() -> int:
         else:
             pull_image(payload, args.image or "")
     finally:
+        verify_mounted()
         cleanup_transfer(args.envelope.parent)
     print(json.dumps({args.kind: "installed"}))
     return 0

@@ -1081,7 +1081,7 @@ automatically; 429 and 5xx responses are retried.
 | `overwrite` | boolean | No | `false` | Replace an existing `save_to` file with different content |
 | `return_content` | `"full"` \| `"summary"` \| `"none"` | No | `"full"` | `summary` inlines the first 2,000 characters; `none` inlines nothing |
 | `temperature` | float | No | — | 0.0-2.0 |
-| `max_tokens` | integer | No | — | 1-32,768, including deep-thinking tokens |
+| `max_tokens` | integer | No | 32,768 | 1-32,768, including deep-thinking tokens |
 | `top_p` | float | No | — | 0.0-1.0 |
 | `repetition_penalty` | float | No | — | 0.0-2.0; Ark-only |
 | `thinking` | boolean | No | — | Deprecated and ignored; `false` only logs a warning |

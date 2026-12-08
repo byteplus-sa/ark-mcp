@@ -1252,7 +1252,7 @@ to `BYTEPLUS_REQUEST_TIMEOUT_MS`).
 | `overwrite` | boolean | No | Allow `save_to` to replace an existing file with different content (default: false) |
 | `return_content` | "full" \| "summary" \| "none" | No | How much of the answer to inline (default: `full`; `summary` is the first 2,000 characters) |
 | `temperature` | float | No | Sampling temperature (0.0-2.0) |
-| `max_tokens` | integer | No | Maximum output tokens (1-32,768), including deep-thinking tokens |
+| `max_tokens` | integer | No | Maximum output tokens (1-32,768), including deep-thinking tokens. Defaults to 32,768. |
 | `top_p` | float | No | Nucleus sampling probability (0.0-1.0) |
 | `repetition_penalty` | float | No | Repetition penalty (0.0-2.0). Ark-only parameter. |
 | `thinking` | boolean | No | **Deprecated, ignored.** `thinking=false` only logs a warning; it will be removed |

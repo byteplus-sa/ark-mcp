@@ -189,6 +189,7 @@ class Workspace:
             ]
             module = ROOT / "deploy/terraform/byteplus"
             sources.extend(module.glob("*.tf"))
+            sources.extend(module.glob("*.tftpl"))
             sources.append(module / ".terraform.lock.hcl")
             sources.extend((module / "scripts").glob("*.py"))
             sources.extend((module / "scripts").glob("*.sh"))
@@ -266,8 +267,13 @@ class Workspace:
             )
         ):
             raise ValueError("Frozen source manifest is invalid.")
-        expected = {entry for entry in manifest if entry.endswith(".tf")}
-        actual = {str(path.relative_to(self.path)) for path in self.module.glob("*.tf")}
+        suffixes = (".tf", ".tftpl")
+        expected = {entry for entry in manifest if entry.endswith(suffixes)}
+        actual = {
+            str(path.relative_to(self.path))
+            for path in self.module.iterdir()
+            if path.suffix in suffixes
+        }
         if actual != expected:
             raise ValueError("Unexpected or missing Terraform source files.")
         digest.update(manifest_bytes)

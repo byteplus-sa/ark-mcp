@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from ark_mcp.security import output_paths
 from ark_mcp.security.output_paths import (
     OutputPathError,
     allowed_output_roots,
@@ -52,7 +53,12 @@ def test_directory_rejected_for_file_kind(root: Path) -> None:
         resolve_output_path(str(root) + os.sep, roots=[root], kind="file")
 
 
-def test_write_creates_parents_and_is_exclusive(root: Path) -> None:
+@pytest.mark.parametrize("portable", [False, True])
+def test_write_creates_parents_and_is_exclusive(
+    root: Path, monkeypatch: pytest.MonkeyPatch, portable: bool
+) -> None:
+    if portable:
+        monkeypatch.setattr(output_paths, "_DIR_FD_SUPPORTED", False)
     dest = resolve_output_path(str(root / "a" / "b" / "c.bin"), roots=[root], kind="file")
     outcome = write_output_file(dest, b"one", roots=[root], overwrite=False)
     assert outcome.status == "written"
@@ -63,11 +69,35 @@ def test_write_creates_parents_and_is_exclusive(root: Path) -> None:
     assert dest.read_bytes() == b"one"
 
 
-def test_identical_rewrite_is_already_present(root: Path) -> None:
+@pytest.mark.parametrize("portable", [False, True])
+def test_identical_rewrite_is_already_present(
+    root: Path, monkeypatch: pytest.MonkeyPatch, portable: bool
+) -> None:
+    if portable:
+        monkeypatch.setattr(output_paths, "_DIR_FD_SUPPORTED", False)
     dest = root / "same.bin"
     write_output_file(dest, b"same", roots=[root], overwrite=False)
     outcome = write_output_file(dest, b"same", roots=[root], overwrite=False)
     assert outcome.status == "already_present"
+
+
+@pytest.mark.parametrize("portable", [False, True])
+def test_differently_sized_destination_does_not_need_content_reads(
+    root: Path, monkeypatch: pytest.MonkeyPatch, portable: bool
+) -> None:
+    if portable:
+        monkeypatch.setattr(output_paths, "_DIR_FD_SUPPORTED", False)
+    target = root / "saved.bin"
+    target.write_bytes(b"previous contents")
+
+    def refuse_content_read(fd: int, size: int) -> bytes:
+        pytest.fail("A size mismatch should skip reading the previous content.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(output_paths.os, "read", refuse_content_read)
+        result = write_output_file(target, b"updated", roots=[root], overwrite=True)
+    assert result.status == "overwritten"
+    assert target.read_bytes() == b"updated"
 
 
 def test_overwrite_replaces(root: Path) -> None:

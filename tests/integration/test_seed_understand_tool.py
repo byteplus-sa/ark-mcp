@@ -7,14 +7,19 @@ understanding, video understanding, reasoning mode, and error paths.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
 from fastmcp.tools import ToolResult
 
 from ark_mcp.domain.errors import NormalizedProviderError, ProviderError
-from ark_mcp.providers.modelark.schemas import ChatCompletionProviderResponse
+from ark_mcp.providers.modelark.schemas import (
+    ChatCompletionProviderRequest,
+    ChatCompletionProviderResponse,
+)
 from ark_mcp.providers.modelark.understanding import SeedUnderstandingService
+from ark_mcp.runtime import BudgetExceededError, BudgetLedger, CostEstimate, get_principal
 from ark_mcp.tools.seed_understand import (
     SeedUnderstandInput,
     SeedUnderstandOutput,
@@ -35,6 +40,67 @@ def _patch_understanding_service(
         return response, "req-test-789"
 
     monkeypatch.setattr(SeedUnderstandingService, "generate", mock_generate)
+
+
+@pytest.mark.parametrize(
+    ("limit", "with_media", "accepted"),
+    [(0.05, False, False), (0.10, False, True), (0.10, True, False)],
+)
+async def test_understanding_reserves_and_settles_against_daily_budget(
+    limit: float,
+    with_media: bool,
+    accepted: bool,
+    fake_ctx: FakeContext,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = fake_ctx.lifespan_context["runtime"]
+    original_ledger = runtime.budget_ledger
+    ledger = BudgetLedger(tmp_path / "understanding-budget.sqlite3", daily_limit_usd=limit)
+    runtime.budget_ledger = ledger
+    calls: list[ChatCompletionProviderRequest] = []
+
+    async def generate(
+        service: SeedUnderstandingService, request: ChatCompletionProviderRequest
+    ) -> tuple[ChatCompletionProviderResponse, str | None]:
+        calls.append(request)
+        response = ChatCompletionProviderResponse.model_validate(
+            {
+                "choices": [{"message": {"content": "A short answer."}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10},
+            }
+        )
+        return response, None
+
+    monkeypatch.setattr(SeedUnderstandingService, "generate", generate)
+    try:
+        options = (
+            SeedUnderstandInput(
+                prompt="Describe the image.",
+                images=[{"kind": "url", "url": "https://example.com/example.png"}],
+                max_tokens=1,
+            )
+            if with_media
+            else SeedUnderstandInput(prompt="Summarize this sentence.")
+        )
+        if not accepted:
+            with pytest.raises(BudgetExceededError):
+                await seed_understand(options, fake_ctx)
+            assert calls == []
+        else:
+            result = await seed_understand(options, fake_ctx)
+            assert isinstance(result, SeedUnderstandOutput)
+            assert len(calls) == 1
+            assert calls[0].max_tokens == 32_768
+            # The conservative admission estimate is replaced by the
+            # measured usage once a complete provider reply is available.
+            reservation = await ledger.reserve(
+                get_principal(fake_ctx), CostEstimate(product="image", amount_usd=0.09)
+            )
+            await ledger.release(reservation)
+    finally:
+        runtime.budget_ledger = original_ledger
+        await ledger.close()
 
 
 class TestSeedUnderstandTool:

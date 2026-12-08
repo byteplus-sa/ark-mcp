@@ -63,6 +63,7 @@ def test_workspace_creation_preserves_source_and_protects_files(
     assert workspace.path.stat().st_mode & 0o777 == 0o700
     assert (workspace.path / "config.json").stat().st_mode & 0o777 == 0o600
     assert (workspace.module / ".terraform.lock.hcl").exists()
+    assert (workspace.module / "bootstrap.sh.tftpl").stat().st_mode & 0o777 == 0o600
     assert not list((workspace.path / "source").rglob("terraform.tfstate"))
     assert not list((workspace.path / "source").rglob(".env"))
     with pytest.raises(FileExistsError):
@@ -108,7 +109,7 @@ def test_fingerprint_excludes_terraform_runtime_but_detects_source_changes(
     (workspace.module / "terraform.tfstate").write_text("runtime state")
     (workspace.module / "terraform.tfvars.json").write_text("{}")
     assert workspace.fingerprint() == original
-    source = workspace.module / "outputs.tf"
+    source = workspace.module / "bootstrap.sh.tftpl"
     source.write_text(source.read_text() + "\n")
     assert workspace.fingerprint() != original
     (workspace.module / "unexpected.tf").write_text("")

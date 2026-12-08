@@ -7,6 +7,7 @@ variation tool handler.
 
 from __future__ import annotations
 
+import math
 from typing import Literal
 
 from ark_mcp.observability.logger import info as log_info
@@ -75,7 +76,14 @@ def _live_understanding_rates(model_id: str | None) -> tuple[float, float] | Non
         return None
     input_rate = prompt.price_per_million_tokens
     output_rate = completion.price_per_million_tokens
-    if input_rate is None or output_rate is None:
+    if (
+        input_rate is None
+        or output_rate is None
+        or not math.isfinite(input_rate)
+        or not math.isfinite(output_rate)
+        or input_rate <= 0
+        or output_rate <= 0
+    ):
         return None
     return input_rate, output_rate
 
@@ -134,7 +142,7 @@ def estimate_cost(
         )
         out = (max_tokens or 0) / 1_000_000 * output_rate
         inp = (prompt_tokens or 0) / 1_000_000 * input_rate
-        return round(variations * (inp + out), 4)
+        return math.ceil(variations * (inp + out) * 1_000_000) / 1_000_000
     return 0.0
 
 

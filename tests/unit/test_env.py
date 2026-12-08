@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from ark_mcp.config.env import Settings
+from ark_mcp.config.env import Settings, get_settings
 
 
 class TestSettings:
@@ -96,8 +96,9 @@ class TestSettings:
                 ],
             )
         message = str(excinfo.value)
-        assert "default model 'dreamina-seedance-2-5-260628' is missing" in message
-        assert "dreamina-seedance-2-0-260128" in message
+        assert "Seedance default model is missing from its bindings" in message
+        assert "Set the default model environment variable to one of the bound IDs" in message
+        assert "dreamina-seedance-2-0-260128" not in message
 
     def test_removed_premium_binding_is_rejected(self) -> None:
         with pytest.raises(ValueError, match="Input should be"):
@@ -143,6 +144,25 @@ class TestSettings:
         assert settings.cv_base_url == "https://cv.example.com"
         with pytest.raises(ValueError, match="BYTEPLUS_CV_BASE_URL must use HTTPS"):
             Settings(_env_file=None, BYTEPLUS_CV_BASE_URL="http://cv.example.com")
+
+    def test_startup_validation_reports_guidance_without_input_values(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        selected_transport = "unrecognized-transport"
+        monkeypatch.setenv("MCP_TRANSPORT", selected_transport)
+        with pytest.raises(ValueError, match="MCP_TRANSPORT must be stdio or http") as error:
+            get_settings()
+        assert selected_transport not in str(error.value)
+
+    def test_startup_configuration_source_errors_hide_input(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        invalid_json = "not-a-json-list"
+        monkeypatch.setenv("SEEDANCE_MODEL_BINDINGS", invalid_json)
+        with pytest.raises(ValueError, match="Check JSON values") as error:
+            get_settings()
+        assert invalid_json not in str(error.value)
+        assert error.value.__suppress_context__
 
     def test_allowed_origins_empty(self) -> None:
         settings = Settings(_env_file=None)

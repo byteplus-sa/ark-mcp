@@ -12,6 +12,7 @@ from fastmcp.server.auth import AccessToken, TokenVerifier
 
 from ark_mcp.providers.seed_speech.schemas import SeedAudioProviderResponse
 from ark_mcp.providers.seed_speech.seed_audio import SeedAudioService
+from ark_mcp.security import task_admission
 from ark_mcp.server import create_server
 from tests.integration.test_http_security import _http_settings
 
@@ -145,6 +146,56 @@ async def terminal(client: httpx.AsyncClient, task_id: str) -> dict[str, Any]:
             if result.get("result", {}).get("status") != "working":
                 return result
             await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("native_first", [True, False])
+async def test_native_and_ordinary_jobs_share_retained_admission_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native_first: bool
+) -> None:
+    monkeypatch.setattr(task_admission, "_MAX_RETAINED_JOBS", 1)
+    provider = AsyncMock(
+        return_value=(
+            SeedAudioProviderResponse(url="https://output.example.com/tone.wav"),
+            "audio-log-id",
+        )
+    )
+    monkeypatch.setattr(SeedAudioService, "generate", provider)
+    monkeypatch.setattr(SeedAudioService, "close", AsyncMock())
+
+    async with task_client(tmp_path) as client:
+
+        async def ordinary_submit() -> dict[str, Any]:
+            return await compatibility_call(
+                client,
+                "tenant-a",
+                "ark_job_submit",
+                {
+                    "input": {
+                        "tool_name": "seed_audio_generate",
+                        "arguments": {"input": {"text_prompt": "A short tone", "persist": False}},
+                    }
+                },
+            )
+
+        if native_first:
+            first = await submit(client)
+            completed = await terminal(client, first["result"]["taskId"])
+            assert completed["result"]["status"] == "completed"
+            denied = await ordinary_submit()
+        else:
+            first = await ordinary_submit()
+            job_id = first["result"]["structuredContent"]["job_id"]
+            completed = await compatibility_terminal(client, "tenant-a", job_id)
+            assert completed["result"]["structuredContent"]["status"] == "completed"
+            denied = await submit(client)
+
+        assert "Background job capacity reached" in str(denied)
+        unauthorized = await submit(client, "no-scope")
+        assert "Background job capacity reached" not in str(unauthorized)
+        discovery = await compatibility_call(client, "tenant-a", "ark_job_capabilities", {})
+        assert discovery["result"]["structuredContent"]["targets"]
+
+    provider.assert_awaited_once()
 
 
 @pytest.mark.parametrize("principal_source", ["sub", "subject", "client_id"])

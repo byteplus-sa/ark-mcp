@@ -10,6 +10,7 @@ locally and get an ``export_error`` instead.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -88,7 +89,9 @@ async def prepare_local_export(
         )
     require_stdio(settings, field)
     roots = await allowed_output_roots(ctx, settings)
-    path = resolve_output_path(raw, roots=roots, kind="dir" if is_dir else "file", field=field)
+    path = await asyncio.to_thread(
+        resolve_output_path, raw, roots=roots, kind="dir" if is_dir else "file", field=field
+    )
     return LocalExportTarget(path, roots, is_dir=is_dir, overwrite=overwrite)
 
 
@@ -96,7 +99,7 @@ async def artifact_bytes(store: ArtifactStore, ref: ArtifactRef, auth: AuthConte
     """Read a persisted artifact's bytes from the local file or the store."""
     location = await store.locate(ref.id, auth=auth)
     if location.path is not None:
-        return Path(location.path).read_bytes()
+        return await asyncio.to_thread(Path(location.path).read_bytes)
     stored = await store.get(ref.id, auth=auth)
     return stored.data
 
@@ -122,7 +125,7 @@ async def write_artifact(
         data = base64.b64decode(ref.fallback_data)
     else:
         data = await artifact_bytes(store, ref, auth)
-    return write_output_file(dest, data, roots=roots, overwrite=overwrite)
+    return await asyncio.to_thread(write_output_file, dest, data, roots=roots, overwrite=overwrite)
 
 
 async def export_ref(

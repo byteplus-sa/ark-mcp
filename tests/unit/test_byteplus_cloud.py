@@ -385,6 +385,28 @@ def test_preflight_rejects_sold_out_instance_type() -> None:
         inventory_cloud(payload, []).preflight(CONFIG)
 
 
+def test_verify_public_endpoint_checks_deployment_association() -> None:
+    from ipaddress import IPv4Address
+
+    payload = inventory()
+    payload["DescribeEipAddresses"]["EipAddresses"] = [
+        {
+            "EipAddress": "203.0.113.20",
+            "InstanceId": "i-test",
+            "InstanceType": "EcsInstance",
+            "Status": "Attached",
+            "ProjectName": CONFIG["project_name"],
+            "Name": f"{CONFIG['name']}-eip",
+        }
+    ]
+    seen: list[str] = []
+    cloud = inventory_cloud(payload, seen)
+    cloud.verify_public_endpoint("i-test", IPv4Address("203.0.113.20"), CONFIG)
+    assert seen == ["DescribeEipAddresses"]
+    with pytest.raises(CloudError, match="association"):
+        cloud.verify_public_endpoint("i-other", IPv4Address("203.0.113.20"), CONFIG)
+
+
 def test_verify_instance_queries_both_instance_and_storage_identity() -> None:
     seen: list[str] = []
     inventory_cloud(inventory(), seen).verify_instance("i-test", "vol-test", CONFIG)

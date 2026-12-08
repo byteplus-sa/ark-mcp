@@ -20,7 +20,7 @@ from ark_mcp.domain.background_jobs import (
 from ark_mcp.observability.logger import info as log_info
 from ark_mcp.observability.metrics import record_background_job_submission
 from ark_mcp.runtime import get_principal
-from ark_mcp.security.tasks import claim_mcp_task_owner, require_mcp_task_owner
+from ark_mcp.security.tasks import require_mcp_task_owner
 from ark_mcp.tools._task_execution import context_log
 
 
@@ -127,12 +127,8 @@ async def ark_job_submit(
             ctx,
             target,
             input.arguments,
+            owner,
         )
-        try:
-            await claim_mcp_task_owner(ctx, accepted.job_id, owner)
-        except PermissionError as exc:
-            await background_job_bridge.cancel(ctx.fastmcp, accepted.job_id)
-            raise ToolError("The background job could not be assigned to the caller.") from exc
     except Exception:
         record_background_job_submission(
             target=input.tool_name,

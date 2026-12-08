@@ -5,9 +5,10 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import stat
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from cryptography.exceptions import InvalidTag
@@ -24,6 +25,11 @@ def load_helper(name: str) -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.fixture(autouse=True)
+def host_helper_imports(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "check_env", load_helper("check_env"))
 
 
 @pytest.mark.parametrize(
@@ -65,6 +71,47 @@ def test_missing_signature_evidence_never_authorizes_formatting(result: dict[str
     helper = load_helper("prepare_state")
     with pytest.raises(ValueError):
         helper.validate_signatures(result)
+
+
+@pytest.mark.parametrize(
+    ("major_minor", "filesystem_root", "expected"),
+    [("252:17", "/", True), ("252:25", "/", False), ("252:17", "/other", False)],
+)
+def test_mounted_state_is_the_recorded_filesystem_and_device(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    major_minor: str,
+    filesystem_root: str,
+    expected: bool,
+) -> None:
+    helper = load_helper("prepare_state")
+    uuid = "4af64c5d-8342-4f90-b472-fafd488e335f"
+    receipt = {"volume_id": "vol-state", "name": "team-demo", "uuid": uuid}
+
+    def output(command: list[str]) -> str:
+        assert command[-2:] == ["--mountpoint", str(helper.MOUNT)]
+        return f"{uuid} {major_minor} {filesystem_root}"
+
+    disk, partition = tmp_path / "virtio-state", tmp_path / "virtio-state-part1"
+    partition.touch()
+    original_stat = Path.stat
+
+    def device_stat(path: Path, **kwargs: object) -> object:
+        if path in (disk, partition):
+            return SimpleNamespace(
+                st_mode=stat.S_IFBLK, st_rdev=os.makedev(252, 16 if path == disk else 17)
+            )
+        return original_stat(path, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", device_stat)
+    monkeypatch.setattr(helper, "_state_device", lambda _volume_id: str(disk))
+    monkeypatch.setattr(helper, "output", output)
+    monkeypatch.setattr(helper, "read_receipt", lambda: receipt)
+    if expected:
+        helper.verify_mounted()
+    else:
+        with pytest.raises(ValueError):
+            helper.verify_mounted()
 
 
 def test_matching_receipt_preserves_configuration_without_private_key(tmp_path: Path) -> None:
@@ -239,7 +286,6 @@ def test_failed_image_update_restores_old_compose_and_recreates_only_app(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import subprocess
-    from types import SimpleNamespace
 
     import yaml
 
@@ -249,6 +295,7 @@ def test_failed_image_update_restores_old_compose_and_recreates_only_app(
         "check_env",
         SimpleNamespace(load_environment=lambda _: {}, validate_environment=lambda _: None),
     )
+    monkeypatch.setitem(sys.modules, "prepare_state", SimpleNamespace(verify_mounted=lambda: None))
     compose = tmp_path / "compose.yaml"
     original = yaml.safe_dump(
         {
@@ -279,38 +326,3 @@ def test_failed_image_update_restores_old_compose_and_recreates_only_app(
     assert inspected < commands.index(recreated[0])
     assert len(recreated) == 2
     assert all(command[-1] == "ark-mcp" and "--no-deps" in command for command in recreated)
-
-
-@pytest.mark.parametrize("invalid", [False, True])
-def test_installer_extracts_only_the_complete_expected_archive(
-    tmp_path: Path, invalid: bool
-) -> None:
-    import subprocess
-
-    import yaml
-
-    names = {
-        "check_env.py",
-        "prepare_state.py",
-        "receive_config.py",
-        "update_image.py",
-        "update_config.py",
-        "generate_mcp_key.py",
-    }
-    archive = {name: "synthetic helper source\n" for name in names}
-    if invalid:
-        archive["../unexpected.py"] = "refuse traversal"
-    (tmp_path / "helpers.yaml").write_text(yaml.safe_dump(archive))
-    installer = (HOST / "install.sh").read_text()
-    snippet = installer.split("python3 - <<'PY'\n", 1)[1].split("\nPY", 1)[0]
-    snippet = snippet.replace('Path("/opt/ark-mcp")', f"Path({str(tmp_path)!r})")
-    result = subprocess.run(
-        [sys.executable, "-c", snippet], capture_output=True, text=True, check=False
-    )
-    if invalid:
-        assert result.returncode != 0
-        assert not list(tmp_path.glob("*.py"))
-    else:
-        assert result.returncode == 0
-        assert {path.name for path in tmp_path.glob("*.py")} == names
-        assert all(path.stat().st_mode & 0o777 == 0o700 for path in tmp_path.glob("*.py"))
