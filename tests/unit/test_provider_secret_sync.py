@@ -30,6 +30,13 @@ REFERENCE = {
 }
 
 
+@pytest.fixture(autouse=True)
+def verified_mock_storage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Provider-update unit tests model a verified mounted state filesystem."""
+    monkeypatch.setitem(sys.modules, "check_env", helper("check_env"))
+    monkeypatch.setitem(sys.modules, "prepare_state", SimpleNamespace(verify_mounted=lambda: None))
+
+
 @pytest.fixture
 def workspace(tmp_path: Path) -> Workspace:
     result = Workspace.create(
@@ -273,7 +280,7 @@ def test_transport_failure_recovers_the_same_host_transaction(
     cleanups = []
 
     class Guest:
-        def operation(self, name: str, command: str, **kwargs: Any) -> str:
+        def state_operation(self, name: str, command: str, **kwargs: Any) -> str:
             if name.endswith("-cleanup"):
                 cleanups.append(command)
                 return "{}"

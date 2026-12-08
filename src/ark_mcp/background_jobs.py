@@ -12,7 +12,6 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import without_injected_parameters
 from fastmcp.tools import FunctionTool
 from fastmcp.utilities.tasks import DEFAULT_POLL_INTERVAL_MS
-from fastmcp_tasks.creation import create_task
 from fastmcp_tasks.handlers import tasks_cancel, tasks_get
 
 from ark_mcp.domain.background_jobs import (
@@ -29,6 +28,8 @@ if TYPE_CHECKING:
     from fastmcp import Context, FastMCP
     from fastmcp.tools.base import Tool
     from pydantic import JsonValue
+
+    from ark_mcp.security.auth_context import AuthContext
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,8 +83,12 @@ class BackgroundJobBridge:
         context: Context,
         target: Tool,
         arguments: dict[str, JsonValue],
+        owner: AuthContext,
     ) -> BackgroundJobAccepted:
         """Validate and durably enqueue one registered task-enabled tool."""
+        # Task ownership depends on the runtime, which imports this registry.
+        from ark_mcp.security.tasks import enqueue_mcp_task
+
         if isinstance(target, FunctionTool):
             target_signature = signature(
                 without_injected_parameters(target.fn, run_in_thread=target.run_in_thread)
@@ -94,10 +99,8 @@ class BackgroundJobBridge:
                 raise ToolError(
                     f"Invalid arguments for background target {target.name!r}."
                 ) from exc
-        created = await create_task(
-            target,
-            {key: cast("object", value) for key, value in arguments.items()},
-            context,
+        created = await enqueue_mcp_task(
+            context, target, {key: cast("object", value) for key, value in arguments.items()}, owner
         )
         return BackgroundJobAccepted(
             job_id=created.task_id,

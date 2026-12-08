@@ -169,7 +169,7 @@ def apply(workspace: Workspace, args: argparse.Namespace) -> None:
                         host_operation,
                     ]
                 )
-                result = json.loads(guest.operation(phase + "-reconcile", command))
+                result = json.loads(guest.state_operation(phase + "-reconcile", command))
                 recovered = result.get("status") if isinstance(result, dict) else None
                 if recovered not in {
                     "absent",
@@ -182,7 +182,7 @@ def apply(workspace: Workspace, args: argparse.Namespace) -> None:
                 if recovered in {"rolled_back", "recovery_failed"}:
                     generation = int(host_operation.rsplit("-", 1)[1]) + 1
                     host_operation = f"config-{pending['sequence']}-{generation}"
-                guest.operation(
+                guest.state_operation(
                     phase + "-cleanup", cli.transfer_cleanup_command(pending["transfer"])
                 )
             journal = workspace.journal()

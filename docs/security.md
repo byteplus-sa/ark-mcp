@@ -22,6 +22,10 @@ Upstream release details:
 Stage upgrades separately, finish active jobs before restarting, and preserve
 runtime state, artifact storage and any task-snapshot encryption key.
 
+Container validation uses read-only repository permissions. A separate
+publisher grants package-write access for successful default-branch pushes
+and promotes `:edge` only when the validated commit is still the branch tip.
+
 ## Auth modes
 
 `AuthMode` (`config/env.py`) accepts only `local` and `api_key`.
@@ -38,6 +42,9 @@ returns `None` for `LOCAL` or a `SharedKeyVerifier` for `API_KEY`.
 `{127.0.0.1, ::1, localhost}`, `Settings` construction raises
 `ValueError("HTTP on a non-loopback host requires MCP_AUTH_MODE=api_key.")` and
 the server never starts.
+
+Startup validation diagnostics report the invalid setting or constraint while
+omitting the supplied configuration values and chained source errors.
 
 ## Shared-key verification
 
@@ -371,10 +378,13 @@ generation and get tools, `save_to` on `seed_understand` and
 - **Pre-flight.** Paths are validated before any billable provider call, so a
   rejected path never produces paid output.
 - **TOCTOU-safe writes.** Missing parent directories are created one level at
-  a time with containment re-checked. The final directory is opened with
-  `O_NOFOLLOW`, its real location is re-checked against the roots, and the
-  file is published atomically through the directory descriptor. A symlink
-  swapped in after validation cannot redirect the write.
+  a time with containment re-checked. On platforms with directory-descriptor
+  support, the final directory is opened with `O_NOFOLLOW`, its real location
+  is re-checked against the roots, and publication uses that descriptor.
+- **Bounded comparison.** Only regular existing files are eligible for a
+  content comparison. The server checks the opened file identity and size
+  before hashing at most the length of the new content. Local file I/O runs
+  off the event loop.
 - **No silent overwrite.** Publishing is exclusive unless `overwrite=true`; a
   destination that already holds identical bytes (same SHA-256) is a success.
 

@@ -8,15 +8,20 @@ from inspect import signature
 from typing import TYPE_CHECKING, Any
 
 from fastmcp import Context
-from fastmcp.exceptions import ToolError
-from fastmcp.server.dependencies import get_context
+from fastmcp.exceptions import NotFoundError, ToolError
+from fastmcp.server.dependencies import _is_client_tool_call, extract_version_spec, get_context
+from fastmcp.utilities.tasks import TASKS_EXTENSION_ID
+from fastmcp.utilities.versions import VersionSpec
 from fastmcp_tasks import TasksExtension
 from fastmcp_tasks.context import get_task_context
+from fastmcp_tasks.creation import create_task
 from fastmcp_tasks.encryption import snapshot_codec
-from fastmcp_tasks.models import CreateTaskResult
+from fastmcp_tasks.handlers import tasks_cancel
 from mcp.shared.exceptions import MCPError
+from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 
 from ark_mcp.runtime import get_principal, get_runtime
+from ark_mcp.security.task_admission import admit_background_task
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
@@ -27,6 +32,8 @@ if TYPE_CHECKING:
         ToolCallContinuation,
         ToolCallOutcome,
     )
+    from fastmcp.tools.base import Tool
+    from fastmcp_tasks.models import CreateTaskResult
     from mcp_types import CallToolRequestParams
 
     from ark_mcp.config.env import Settings
@@ -70,11 +77,44 @@ class TenantTasksExtension(TasksExtension):
         context: Context,
         call_next: ToolCallContinuation,
     ) -> ToolCallOutcome:
-        owner = get_principal(context)
-        result = await super().intercept_tool_call(params, context, call_next)
-        if isinstance(result, CreateTaskResult):
+        request = context.request_context
+        if (
+            not _is_client_tool_call()
+            or request is None
+            or request.protocol_version not in MODERN_PROTOCOL_VERSIONS
+            or context.client_extension_settings(TASKS_EXTENSION_ID) is None
+        ):
+            return await super().intercept_tool_call(params, context, call_next)
+
+        # Resolve the tool with the same auth, visibility, and version checks
+        # as the pinned TasksExtension before touching the queue.
+        version_str = extract_version_spec(dict(params.meta) if params.meta else None)
+        version = VersionSpec(eq=version_str) if version_str else None
+        try:
+            target = await context.fastmcp.get_tool(params.name, version)
+        except NotFoundError:
+            target = None
+        if target is None or not target.task_config.supports_tasks():
+            return await call_next()
+
+        return await enqueue_mcp_task(context, target, params.arguments, get_principal(context))
+
+
+async def enqueue_mcp_task(
+    context: Context, target: Tool, arguments: dict[str, object] | None, owner: AuthContext
+) -> CreateTaskResult:
+    """Create and assign an admitted task before releasing the queue gate."""
+
+    async def enqueue() -> CreateTaskResult:
+        result = await create_task(target, arguments, context)
+        try:
             await claim_mcp_task_owner(context, result.task_id, owner)
+        except PermissionError as exc:
+            await tasks_cancel(context.fastmcp, result.task_id)
+            raise ToolError("The background job could not be assigned to the caller.") from exc
         return result
+
+    return await admit_background_task(context, arguments, enqueue)
 
 
 async def claim_mcp_task_owner(

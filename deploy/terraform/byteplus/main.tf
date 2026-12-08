@@ -120,6 +120,13 @@ resource "bytepluscc_ecs_instance" "this" {
       error_message = "The existing subnet must belong to the specified VPC and availability zone."
     }
     precondition {
+      condition = alltrue([
+        for file in values(local.bootstrap_files) :
+        !contains(split("\n", chomp(file.content)), local.bootstrap_file_delimiter)
+      ])
+      error_message = "A bootstrap file contains the reserved shell document delimiter."
+    }
+    precondition {
       condition     = length(base64gzip(local.cloud_init)) <= 16384
       error_message = "Encoded compressed ECS user data exceeds the provider's 16 KiB limit."
     }

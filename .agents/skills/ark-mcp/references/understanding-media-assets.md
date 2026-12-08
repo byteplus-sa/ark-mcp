@@ -74,7 +74,8 @@ Do not pass `thinking` (ignored).
   trusting `parsed`.**
 - **`json_retry` (0-2) costs extra billed attempts** and is skipped when
   `finish_reason="length"`: raise `max_tokens` instead (it includes thinking
-  tokens). If a retry call itself fails, the earlier billed answer is kept.
+  tokens). If a retry fails or the daily budget blocks it, the tool keeps the
+  earlier billed answer and its schema violation.
 - **Keep large answers out of context** with `save_to` plus
   `return_content="none"` (or `"summary"`: first 2,000 characters). `save_to` is
   an absolute path inside an allowed output root (stdio only), validated before

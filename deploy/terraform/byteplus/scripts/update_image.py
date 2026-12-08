@@ -46,51 +46,34 @@ def update(
     compose: Path = Path("/opt/ark-mcp/compose.yaml"),
 ) -> None:
     import check_env
+    from prepare_state import verify_mounted
 
-    subprocess.run(["mountpoint", "-q", "/srv/ark-mcp"], check=True)
+    verify_mounted()
     check_env.validate_environment(check_env.load_environment(env))
     subprocess.run(["docker", "image", "inspect", image], capture_output=True, check=True)
     original = compose.read_bytes()
     command = ["docker", "compose", "--env-file", str(env), "-f", str(compose)]
+    recreate = [
+        *command,
+        "up",
+        "-d",
+        "--no-build",
+        "--no-deps",
+        "--force-recreate",
+        "--wait",
+        "--wait-timeout",
+        "240",
+        "ark-mcp",
+    ]
     try:
         set_image(compose, image)
         subprocess.run([*command, "config", "--quiet"], capture_output=True, check=True)
-        subprocess.run(
-            [
-                *command,
-                "up",
-                "-d",
-                "--no-build",
-                "--no-deps",
-                "--force-recreate",
-                "--wait",
-                "--wait-timeout",
-                "240",
-                "ark-mcp",
-            ],
-            capture_output=True,
-            check=True,
-            timeout=960,
-        )
+        verify_mounted()
+        subprocess.run(recreate, capture_output=True, check=True, timeout=960)
     except BaseException:
         replace_file(compose, original)
-        subprocess.run(
-            [
-                *command,
-                "up",
-                "-d",
-                "--no-build",
-                "--no-deps",
-                "--force-recreate",
-                "--wait",
-                "--wait-timeout",
-                "240",
-                "ark-mcp",
-            ],
-            capture_output=True,
-            check=False,
-            timeout=960,
-        )
+        verify_mounted()
+        subprocess.run(recreate, capture_output=True, check=False, timeout=960)
         raise
 
 

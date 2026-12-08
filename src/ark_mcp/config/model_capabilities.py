@@ -58,6 +58,7 @@ SEED_AUDIO_1_5_FORMATS = ("wav", "mp3", "pcm", "ogg_opus")
 SEED_AUDIO_1_5_MAX_REFERENCE_AUDIOS = 6
 SEED_AUDIO_1_5_MAX_REFERENCE_IMAGES = 1
 SEED_AUDIO_1_5_MAX_REFERENCE_VIDEOS = 1
+UNDERSTANDING_CONTEXT_WINDOW_TOKENS = 256_000
 
 
 def image_size_dimensions(size: str | None) -> tuple[int, int] | None:
@@ -171,7 +172,7 @@ class UnderstandingCapabilities:
 
     family: ModelFamily
     model_id: str
-    context_window_tokens: int = 256_000
+    context_window_tokens: int = UNDERSTANDING_CONTEXT_WINDOW_TOKENS
     supports_image: bool = True
     supports_video: bool = True
     supports_audio: bool = False

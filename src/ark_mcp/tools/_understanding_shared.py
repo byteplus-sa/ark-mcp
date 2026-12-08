@@ -11,6 +11,7 @@ logged, or saved.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from typing import Any, Literal
@@ -22,6 +23,7 @@ from jsonschema.exceptions import SchemaError
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ark_mcp.config.env import Settings
+from ark_mcp.config.model_capabilities import UNDERSTANDING_CONTEXT_WINDOW_TOKENS
 from ark_mcp.domain.errors import ProviderError
 from ark_mcp.domain.models import SchemaViolation, UnderstandingChoice, UnderstandingUsage
 from ark_mcp.observability.logger import info as log_info
@@ -29,13 +31,13 @@ from ark_mcp.observability.logger import warning as log_warning
 from ark_mcp.providers.modelark.schemas import ChatCompletionProviderResponse
 from ark_mcp.providers.modelark.understanding import SeedUnderstandingService
 from ark_mcp.providers.retry import RetryPolicy, call_with_retry
-from ark_mcp.runtime import billed_provider_slot
+from ark_mcp.runtime import BudgetExceededError, billed_provider_slot
 from ark_mcp.security.output_paths import (
     OutputPathError,
     validate_output_target,
     write_output_file,
 )
-from ark_mcp.tools._cost import log_cost_estimate
+from ark_mcp.tools._cost import estimate_cost, log_cost_estimate
 from ark_mcp.tools._errors import provider_error_result
 from ark_mcp.tools._task_execution import context_log
 
@@ -45,6 +47,7 @@ _UNDERSTANDING_RETRY_POLICY = RetryPolicy(retry_timeouts=False)
 
 _SUMMARY_CHARS = 2000
 _MAX_SCHEMA_BYTES = 64 * 1024
+_MAX_OUTPUT_TOKENS = 32_768
 
 
 class UnderstandingJsonSchema(BaseModel):
@@ -130,8 +133,9 @@ class UnderstandingOptions(BaseModel):
         ge=0,
         le=2,
         description=(
-            "Extra billed attempts when a JSON answer fails to parse or validate. Not retried "
-            "after finish_reason='length'; raise max_tokens instead."
+            "Extra billed attempts when a JSON answer fails to parse or validate. If budget "
+            "blocks a retry, the previous answer is returned. For truncated answers "
+            "(finish_reason='length'), raise max_tokens."
         ),
     )
     save_to: str | None = Field(
@@ -161,8 +165,11 @@ class UnderstandingOptions(BaseModel):
     max_tokens: int | None = Field(
         None,
         ge=1,
-        le=32768,
-        description="Maximum output tokens including thinking; raise it if finish_reason='length'.",
+        le=_MAX_OUTPUT_TOKENS,
+        description=(
+            "Maximum output tokens including thinking. Defaults to the server cap of "
+            "32,768 when omitted; raise a lower limit if finish_reason='length'."
+        ),
     )
     top_p: float | None = Field(
         None,
@@ -281,6 +288,17 @@ async def run_understanding[OutputT: SeedUnderstandOutput](
     response_format_payload = (
         options.response_format.provider_payload() if options.response_format else None
     )
+    output_limit = options.max_tokens or _MAX_OUTPUT_TOKENS
+    has_media = bool(image_parts or video_parts or audio_parts)
+    context_window = UNDERSTANDING_CONTEXT_WINDOW_TOKENS
+    # The provider tokenizes remote media after fetching it. For those calls,
+    # reserve the supported input envelope rather than pricing the URL as text.
+    system_bytes = len((options.system or "").encode())
+    schema_bytes = (
+        len(json.dumps(response_format_payload, ensure_ascii=False).encode())
+        if response_format_payload is not None
+        else 0
+    )
 
     service = SeedUnderstandingService()
     prompt = options.prompt
@@ -304,7 +322,7 @@ async def run_understanding[OutputT: SeedUnderstandOutput](
                 thinking=supports_thinking,
                 reasoning_effort=options.reasoning_effort,
                 temperature=options.temperature,
-                max_tokens=options.max_tokens,
+                max_tokens=output_limit,
                 top_p=options.top_p,
                 repetition_penalty=options.repetition_penalty,
                 response_format=response_format_payload,
@@ -312,7 +330,10 @@ async def run_understanding[OutputT: SeedUnderstandOutput](
             estimated_cost = log_cost_estimate(
                 product="understanding",
                 variations=1,
-                max_tokens=options.max_tokens,
+                prompt_tokens=context_window
+                if has_media
+                else min(context_window, len(prompt.encode()) + system_bytes + schema_bytes + 128),
+                max_tokens=output_limit,
                 model_id=model_id,
             )
             await ctx.report_progress(progress=50, total=100)
@@ -322,12 +343,43 @@ async def run_understanding[OutputT: SeedUnderstandOutput](
                     provider="modelark",
                     product="understanding",
                     estimated_cost_usd=estimated_cost,
-                ):
+                ) as record_cost:
                     attempt_response, request_id = await call_with_retry(
                         lambda request=request: service.generate(request),  # type: ignore[misc]
                         policy=_UNDERSTANDING_RETRY_POLICY,
                     )
+                    reported = attempt_response.usage
+                    if (
+                        reported is not None
+                        and {"prompt_tokens", "completion_tokens"} <= reported.model_fields_set
+                        and 0 < reported.prompt_tokens <= 2**53
+                        and 0 <= reported.completion_tokens <= 2**53
+                        and (
+                            "total_tokens" not in reported.model_fields_set
+                            or reported.total_tokens
+                            == reported.prompt_tokens + reported.completion_tokens
+                        )
+                    ):
+                        record_cost(
+                            estimate_cost(
+                                product="understanding",
+                                variations=1,
+                                prompt_tokens=reported.prompt_tokens,
+                                max_tokens=reported.completion_tokens,
+                                model_id=model_id,
+                            )
+                        )
                     response = attempt_response
+            except BudgetExceededError:
+                if not checked:
+                    raise
+                log_warning(
+                    "understanding_retry_budget_exhausted_keeping_previous",
+                    model=model_id,
+                    attempt=attempts,
+                )
+                attempts -= 1
+                break
             except ProviderError as exc:
                 if audio_rejection_fallback is not None and not checked and not fallback_used:
                     fallback_used = True
@@ -431,7 +483,9 @@ async def run_understanding[OutputT: SeedUnderstandOutput](
             else content
         ).encode("utf-8")
         try:
-            outcome = write_output_file(target, payload, roots=roots, overwrite=options.overwrite)
+            outcome = await asyncio.to_thread(
+                write_output_file, target, payload, roots=roots, overwrite=options.overwrite
+            )
         except (OutputPathError, OSError) as exc:
             # The completion was billed; keep the answer inline rather than failing.
             await context_log(ctx, "warning", f"save_to failed: {exc}")

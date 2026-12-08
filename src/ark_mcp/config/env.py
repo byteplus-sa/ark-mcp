@@ -15,7 +15,7 @@ import re
 from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -23,11 +23,29 @@ from pydantic import (
     BaseModel,
     Field,
     SecretStr,
+    ValidationError,
     ValidationInfo,
     field_validator,
     model_validator,
 )
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
+
+if TYPE_CHECKING:
+    from urllib.parse import SplitResult
+
+
+def _parse_setting_url(value: str, setting: str) -> SplitResult:
+    try:
+        return urlsplit(value)
+    except ValueError:
+        raise ValueError(f"{setting} must contain a valid URL.") from None
+
+
+def _configured_family[Family: StrEnum](kind: type[Family], value: str, setting: str) -> Family:
+    try:
+        return kind(value)
+    except ValueError:
+        raise ValueError(f"{setting} is not a valid {kind.__name__}.") from None
 
 
 def resolve_env_file() -> str:
@@ -131,6 +149,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         env_ignore_empty=True,
         extra="ignore",
+        hide_input_in_errors=True,
         validate_default=True,
         secrets_dir="/run/secrets" if Path("/run/secrets").is_dir() else None,
     )
@@ -709,9 +728,8 @@ class Settings(BaseSettings):
     @field_validator("mcp_transport")
     @classmethod
     def validate_transport(cls, v: str) -> str:
-        allowed = {"stdio", "http"}
-        if v not in allowed:
-            raise ValueError(f"MCP_TRANSPORT must be one of {allowed}, got '{v}'")
+        if v not in {"stdio", "http"}:
+            raise ValueError("MCP_TRANSPORT must be stdio or http.")
         return v
 
     @field_validator("log_level", mode="before")
@@ -728,16 +746,16 @@ class Settings(BaseSettings):
     )
     @classmethod
     def validate_provider_url(cls, value: str, info: ValidationInfo) -> str:
-        parsed = urlsplit(value)
+        env_var_map = {
+            "modelark_openapi_base_url": "BYTEPLUS_MODELARK_OPENAPI_BASE_URL",
+            "modelark_base_url": "BYTEPLUS_MODELARK_BASE_URL",
+            "seed_audio_base_url": "BYTEPLUS_SEED_AUDIO_BASE_URL",
+            "seed_speech_asr_base_url": "SEED_SPEECH_ASR_BASE_URL",
+            "cv_base_url": "BYTEPLUS_CV_BASE_URL",
+        }
+        variable = env_var_map.get(info.field_name or "", "BYTEPLUS_PROVIDER_BASE_URL")
+        parsed = _parse_setting_url(value, variable)
         if parsed.scheme != "https" or not parsed.hostname:
-            env_var_map = {
-                "modelark_openapi_base_url": "BYTEPLUS_MODELARK_OPENAPI_BASE_URL",
-                "modelark_base_url": "BYTEPLUS_MODELARK_BASE_URL",
-                "seed_audio_base_url": "BYTEPLUS_SEED_AUDIO_BASE_URL",
-                "seed_speech_asr_base_url": "SEED_SPEECH_ASR_BASE_URL",
-                "cv_base_url": "BYTEPLUS_CV_BASE_URL",
-            }
-            variable = env_var_map.get(info.field_name or "", "BYTEPLUS_PROVIDER_BASE_URL")
             raise ValueError(f"{variable} must use HTTPS and include a host")
         if parsed.username or parsed.password:
             raise ValueError("Provider base URLs must not contain credentials")
@@ -761,7 +779,7 @@ class Settings(BaseSettings):
             self.seedream_model_bindings = [
                 ImageModelBinding(
                     model_id=self.seedream_default_model,
-                    family=SeedreamFamily(family),
+                    family=_configured_family(SeedreamFamily, family, "SEEDREAM_MODEL_FAMILY"),
                 )
             ]
 
@@ -782,7 +800,7 @@ class Settings(BaseSettings):
             self.seedance_model_bindings = [
                 VideoModelBinding(
                     model_id=self.seedance_default_model,
-                    family=SeedanceFamily(family),
+                    family=_configured_family(SeedanceFamily, family, "SEEDANCE_MODEL_FAMILY"),
                 )
             ]
             if self.seedance_default_model != SEEDANCE_2_5_FLASH_MODEL_ID:
@@ -808,7 +826,9 @@ class Settings(BaseSettings):
             self.seed_understanding_model_bindings = [
                 UnderstandingModelBinding(
                     model_id=self.seed_understanding_default_model,
-                    family=SeedUnderstandingFamily(family),
+                    family=_configured_family(
+                        SeedUnderstandingFamily, family, "SEED_UNDERSTANDING_MODEL_FAMILY"
+                    ),
                 )
             ]
 
@@ -826,8 +846,8 @@ class Settings(BaseSettings):
                 raise ValueError(f"{label} model bindings contain duplicate IDs.")
             if default_model not in ids:
                 raise ValueError(
-                    f"{label} default model '{default_model}' is missing from its bindings. "
-                    f"Set the default model env var to one of the bound IDs: {ids}."
+                    f"{label} default model is missing from its bindings. "
+                    "Set the default model environment variable to one of the bound IDs."
                 )
         if self.artifact_ttl_seconds <= 0:
             raise ValueError("ARTIFACT_TTL_SECONDS must be positive")
@@ -840,9 +860,11 @@ class Settings(BaseSettings):
         if self.connect_timeout_ms <= 0 or self.request_timeout_ms <= 0:
             raise ValueError("Provider timeouts must be positive")
         for origin in self.allowed_origins:
-            parsed = urlsplit(origin)
+            parsed = _parse_setting_url(origin, "MCP_ALLOWED_ORIGINS")
             if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-                raise ValueError(f"Invalid MCP allowed origin: '{origin}'")
+                raise ValueError(
+                    "MCP_ALLOWED_ORIGINS entries must use HTTP or HTTPS and include a host."
+                )
         if self.mcp_auth_mode is AuthMode.API_KEY and not re.fullmatch(
             r"[a-f0-9]{64}", self.mcp_api_key_sha256.get_secret_value()
         ):
@@ -881,7 +903,10 @@ class Settings(BaseSettings):
                 "BYTEPLUS_MODELARK_SECRET_KEY."
             )
         if self.modelark_asset_verify_callback_url:
-            parsed_callback = urlsplit(self.modelark_asset_verify_callback_url)
+            parsed_callback = _parse_setting_url(
+                self.modelark_asset_verify_callback_url,
+                "BYTEPLUS_MODELARK_ASSET_VERIFY_CALLBACK_URL",
+            )
             if parsed_callback.scheme != "https" or not parsed_callback.hostname:
                 raise ValueError(
                     "BYTEPLUS_MODELARK_ASSET_VERIFY_CALLBACK_URL must be an HTTPS URL."
@@ -916,7 +941,18 @@ class Settings(BaseSettings):
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     """Return cached application settings."""
-    return Settings()
+    try:
+        return Settings()
+    except ValidationError as exc:
+        diagnostics = []
+        for error in exc.errors(include_input=False, include_context=False, include_url=False):
+            field = ".".join(map(str, error["loc"]))
+            diagnostics.append(f"{field}: {error['msg']}" if field else error["msg"])
+        raise ValueError("Invalid Ark MCP configuration. " + " ".join(diagnostics)) from None
+    except SettingsError:
+        raise ValueError(
+            "Could not read Ark MCP configuration. Check JSON values and configured settings sources."
+        ) from None
 
 
 def refresh_settings() -> Settings:

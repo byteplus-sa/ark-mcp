@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from functools import cache
-from ipaddress import IPv4Network
+from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -483,3 +483,28 @@ class Cloud:
             or volume.get("DeleteWithInstance") is not False
         ):
             raise CloudError("Retained state disk identity or attachment does not match.")
+
+    def verify_public_endpoint(
+        self, instance_id: str, address: IPv4Address, config: dict[str, Any]
+    ) -> None:
+        """Verify that the recorded EIP is still attached to the intended instance."""
+        self._validate_config(config)
+        _identifier(instance_id)
+        project = _text(config, "project_name")
+        ip = str(address)
+        eip = _one(
+            self.request(
+                "vpc", "DescribeEipAddresses", {"EipAddresses.1": ip, "ProjectName": project}
+            ),
+            "EipAddresses",
+            "EipAddress",
+            ip,
+        )
+        if (
+            eip.get("InstanceType") != "EcsInstance"
+            or eip.get("InstanceId") != instance_id
+            or eip.get("Status") != "Attached"
+            or eip.get("ProjectName") != project
+            or eip.get("Name") != f"{_text(config, 'name')}-eip"
+        ):
+            raise CloudError("Public EIP association does not match the recorded deployment.")

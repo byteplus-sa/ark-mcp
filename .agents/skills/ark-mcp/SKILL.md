@@ -83,6 +83,9 @@ flowchart LR
   faster than `poll_after_ms` and read the tool result from `result`
   (`structured_content`). A client that negotiates native MCP task
   augmentation may call the tool directly with task metadata instead.
+- Both submission paths share the server's retained-job and input limits.
+  After an explicit capacity rejection, wait for retained inputs to expire
+  or submit a smaller input. Poll existing jobs as usual.
 - **The Ark `job_id` is not a provider task ID.** The provider ID is inside
   the job result. Submission is non-idempotent: after a timeout or lost
   response, do not blindly resubmit (reconcile first). Stdio jobs are

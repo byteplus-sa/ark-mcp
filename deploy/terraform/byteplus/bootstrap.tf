@@ -35,7 +35,7 @@ locals {
     ],
     [""]
   ))
-  bootstrap_files = {
+  bootstrap_files = merge({
     "/opt/ark-mcp/compose.yaml" = {
       content = yamlencode(local.compose), permissions = "0644"
     }
@@ -47,16 +47,6 @@ locals {
     }
     "/opt/ark-mcp/activate.sh" = {
       content = file("${path.module}/scripts/activate.sh"), permissions = "0700"
-    }
-    "/opt/ark-mcp/helpers.yaml" = {
-      content = yamlencode({
-        "check_env.py"        = file("${path.module}/scripts/check_env.py")
-        "prepare_state.py"    = file("${path.module}/scripts/prepare_state.py")
-        "receive_config.py"   = file("${path.module}/scripts/receive_config.py")
-        "update_image.py"     = file("${path.module}/scripts/update_image.py")
-        "update_config.py"    = file("${path.module}/scripts/update_config.py")
-        "generate_mcp_key.py" = file("${path.module}/../../../scripts/generate_mcp_key.py")
-      }), permissions         = "0600"
     }
     "/opt/ark-mcp/install.sh" = {
       content = file("${path.module}/scripts/install.sh"), permissions = "0700"
@@ -70,17 +60,18 @@ locals {
     "/etc/systemd/system/ark-mcp-install.service" = {
       content = file("${path.module}/scripts/ark-mcp-install.service"), permissions = "0644"
     }
-  }
-  cloud_init = "#cloud-config\n${yamlencode({
-    write_files = [for path, entry in local.bootstrap_files : {
-      path        = path
-      owner       = "root:root"
-      permissions = entry.permissions
-      content     = entry.content
-    }]
-    runcmd = [
-      ["systemctl", "daemon-reload"],
-      ["systemctl", "enable", "--now", "--no-block", "ark-mcp-install.service"],
-    ]
-  })}"
+    "/opt/ark-mcp/generate_mcp_key.py" = {
+      content = file("${path.module}/../../../scripts/generate_mcp_key.py"), permissions = "0700"
+    }
+    }, {
+    for name in ["check_env.py", "prepare_state.py", "receive_config.py", "update_image.py", "update_config.py"] :
+    "/opt/ark-mcp/${name}" => {
+      content = file("${path.module}/scripts/${name}"), permissions = "0700"
+    }
+  })
+  bootstrap_file_delimiter = "ARK_MCP_BOOTSTRAP_FILE"
+  cloud_init = templatefile("${path.module}/bootstrap.sh.tftpl", {
+    files     = local.bootstrap_files
+    delimiter = local.bootstrap_file_delimiter
+  })
 }

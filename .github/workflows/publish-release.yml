@@ -44,7 +44,6 @@ jobs:
     needs: resolve
     permissions:
       contents: read
-      packages: write
     uses: ./.github/workflows/ci.yml
     with:
       ref: ${{ needs.resolve.outputs.sha }}

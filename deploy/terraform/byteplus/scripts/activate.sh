@@ -6,8 +6,8 @@ if [[ "$(id -u)" != "0" ]]; then
     printf '%s\n' 'Run this command with sudo.' >&2
     exit 1
 fi
-if ! mountpoint -q /srv/ark-mcp; then
-    printf '%s\n' 'Refusing to start: persistent storage is not mounted at /srv/ark-mcp.' >&2
+if ! python3 /opt/ark-mcp/prepare_state.py --verify-mounted; then
+    printf '%s\n' 'Refusing to start: persistent storage identity could not be verified.' >&2
     exit 1
 fi
 

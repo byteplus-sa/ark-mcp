@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+umask 077
+
+install -d -m 0755 /opt/ark-mcp
+write_file() {
+    install -T -m "$2" -o root -g root /dev/stdin "$1"
+}
+%{ for path, file in files ~}
+write_file '${path}' '${file.permissions}' <<'${delimiter}'
+${chomp(file.content)}
+${delimiter}
+%{ endfor ~}
+systemctl daemon-reload
+systemctl enable --now --no-block ark-mcp-install.service

@@ -1252,7 +1252,7 @@ to `BYTEPLUS_REQUEST_TIMEOUT_MS`).
 | `overwrite` | boolean | No | Allow `save_to` to replace an existing file with different content (default: false) |
 | `return_content` | "full" \| "summary" \| "none" | No | How much of the answer to inline (default: `full`; `summary` is the first 2,000 characters) |
 | `temperature` | float | No | Sampling temperature (0.0-2.0) |
-| `max_tokens` | integer | No | Maximum output tokens (1-32,768), including deep-thinking tokens |
+| `max_tokens` | integer | No | Maximum output tokens (1-32,768), including deep-thinking tokens. Defaults to 32,768. |
 | `top_p` | float | No | Nucleus sampling probability (0.0-1.0) |
 | `repetition_penalty` | float | No | Repetition penalty (0.0-2.0). Ark-only parameter. |
 | `thinking` | boolean | No | **Deprecated, ignored.** `thinking=false` only logs a warning; it will be removed |
@@ -1274,8 +1274,9 @@ first to get an HTTPS URL.
 
 The server also parses the answer and, for `json_schema`, validates it locally.
 When that fails and `json_retry > 0`, the prompt is re-sent with the violation
-appended. A retry is never attempted when the answer was cut off by
-`max_tokens` (`finish_reason="length"`); raise `max_tokens` instead.
+appended. If the daily budget blocks that retry, the server returns the earlier
+answer and its schema violation. A retry is never attempted when the answer was
+cut off by `max_tokens` (`finish_reason="length"`); raise `max_tokens` instead.
 
 `save_to` writes pretty-printed JSON when the answer parsed as JSON, otherwise
 UTF-8 text. It follows the [local output path](#writing-outputs-to-local-paths)
@@ -1292,7 +1293,7 @@ Returns `SeedUnderstandOutput`:
 | `model`, `completion_id`, `request_id` | Model used and provider IDs for tracing |
 | `choices` | Completion choices; see below |
 | `usage` | `prompt_tokens`, `completion_tokens` (including reasoning), `total_tokens`, and `reasoning_tokens` when the provider reports it — summed over all attempts |
-| `attempts` | Completions requested: 1 plus any `json_retry` attempts used |
+| `attempts` | Completions that produced an answer, including successful retry calls |
 | `saved_path`, `saved_bytes` | Where `save_to` wrote the answer and its size, when set |
 
 Each choice has `content` (the final answer, truncated for `summary`, empty for

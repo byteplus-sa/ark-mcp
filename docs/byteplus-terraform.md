@@ -367,8 +367,13 @@ the original runtime secrets.
 After apply, the CLI verifies instance/disk identities, explicitly initializes
 only the new empty disk, mounts by UUID, configures the host and activates.
 An existing filesystem without the matching marker requires manual recovery,
-never formatting. It then checks HTTPS health, missing/wrong keys, untrusted
-Origin denial, blocked internal routes, two clients' discovery, and a shared
+never formatting. Before reading the team key, verification checks that the
+recorded public IP is attached to the expected instance in the deployment
+project and that the public hostname resolves only to that IP. The HTTPS
+checks connect to the verified IP while keeping certificate verification and
+the configured hostname. They do not use redirects or an ambient proxy.
+The CLI then checks HTTPS health, missing/wrong keys, untrusted Origin denial,
+blocked internal routes, two clients' discovery, and a shared
 Seedream background `dry_run` when available. **No paid generation runs.**
 The result gives the MCP URL and private `team.key` path, never the key.
 Deliver that key through a secret manager.
@@ -401,8 +406,17 @@ including forward and rollback grace periods; poll timeout preserves its ID.
 Private images require fresh registry file flags unless already pulled.
 `resume` also dispatches a recorded pending update automatically.
 
-Frozen-source changes require a separately reviewed migration, not an
-automatic bootstrap upgrade. Each completed verification round starts a new
+Frozen-source changes require a separately reviewed migration. Terraform
+plans an ECS replacement when the bootstrap revision changes. For an existing
+host, install the reviewed state verifier, startup guards, and guest helpers
+as one host migration before sending a new configuration or image transfer
+from this CLI version.
+Validate the existing state receipt first. If there is no receipt, explicitly
+register the verified mounted volume as described below. Legacy in-flight
+invocations retain their recorded command identity and are polled without
+replay. Reconcile any incomplete legacy transfer before starting a new one.
+The operator's `verify` command needs read access to the deployment instance,
+network, state volume, and EIP. Each completed verification round starts a new
 nonbillable job; interrupted rounds retain their job ID and never resubmit it.
 An expired/deleted pending job needs operator reconciliation. Keep the entire private
 workspace, its Terraform state and matching secrets together. Filesystem
@@ -530,9 +544,12 @@ sudo systemctl status ark-mcp-install.service
 sudo journalctl -u ark-mcp-install.service --no-pager
 ```
 
-The installer retries if outbound access is not ready while the EIP attaches.
-It rejects unsupported OS/architecture and leaves the stack inactive.
-`cloud-init` completion alone does not prove package installation succeeded.
+In cloud-init's final stage, a root user-data script installs the bootstrap
+files with explicit permissions and starts `ark-mcp-install.service`. The
+installer retries if outbound access is not ready while the EIP attaches. It
+rejects unsupported OS and architecture and leaves the stack inactive. Check
+the installer unit after cloud-init finishes to confirm that package
+installation succeeded.
 
 ### Initialize only a genuinely new disk
 
@@ -571,8 +588,27 @@ sudo findmnt /srv/ark-mcp
 
 The example assumes an ext4 filesystem on that exact device. Adapt the
 filesystem type and partition for restored disks. `nofail` allows the host
-to boot for repair, but both Docker and Ark MCP refuse to start without the
-mount. Verify the mounted UUID, not merely the existence of the directory.
+to boot for repair. Register the mounted disk using the volume ID from the
+cloud attachment and the independently verified filesystem UUID:
+
+```bash
+sudo python3 - vol-REPLACE YOUR_DEPLOYMENT_NAME "$STATE_UUID" <<'PY'
+import sys
+
+sys.path.insert(0, "/opt/ark-mcp")
+from prepare_state import record_mounted
+
+record_mounted(*sys.argv[1:])
+PY
+```
+
+Use the deployment's actual Terraform `name` and retained volume ID.
+The command writes a root-owned receipt on the system disk after validating
+the mounted filesystem and its block device. It never formats a disk or
+overwrites a conflicting receipt. For a deliberate volume replacement, keep
+the stack stopped, back up the original receipt, and review the new attachment
+and UUID before registering its replacement. Preserve the matching receipt
+when restoring the system disk.
 
 ### Install private configuration
 
@@ -628,14 +664,15 @@ sudo docker compose --env-file /srv/ark-mcp/config/.env \
   -f /opt/ark-mcp/compose.yaml ps
 ```
 
-Activation validates the mount and configuration, creates data directories
+Activation validates the mounted block device and filesystem against the
+state receipt, checks configuration, creates data directories
 (application state uses UID/GID 1001), and starts the stack with health waiting.
-Both Docker daemon startup and the application unit check the mount and private
-configuration, in that order, before starting. This also gates Docker's automatic
+Both Docker daemon startup and the application unit verify the state receipt
+before reading the private configuration. This also gates Docker's automatic
 restart of saved containers after an unclean reboot. It does not halt already
 running containers when configuration is edited or deleted: stop and drain the
 stack while the old configuration is valid, then edit and activate deliberately.
-If a startup guard fails, restore the verified mount and valid configuration,
+If a startup guard fails, restore the recorded mount and valid configuration,
 run `sudo systemctl reset-failed docker.service ark-mcp.service`, then activate.
 
 ## Verify before inviting users
@@ -744,12 +781,10 @@ Verified 2026-11-11:
   [TOS](https://github.com/byteplus-sdk/terraform-provider-bytepluscc/blob/v0.0.63/docs/resources/tos_bucket.md).
   The installed schema requires EBS `pay_type="post"` despite the documentation's
   capitalized example.
-- [Canonical cloud-init write_files implementation](https://github.com/canonical/cloud-init/blob/main/cloudinit/config/cc_write_files.py):
-  supports file payloads. The complete cloud-config uses gzip-compressed user
-  data, with a bundled helper archive, to fit the provider's encoded 16-KiB limit.
-- [Canonical user-data formats](https://cloudinit.readthedocs.io/en/latest/explanation/format.html)
-  and [gzip processing](https://github.com/canonical/cloud-init/blob/main/cloudinit/user_data.py),
-  verified 2026-11-13.
+- The bootstrap is a gzip-compressed user-data script sized to fit the
+  provider's encoded 16-KiB limit. Verified 2026-12-08 against Canonical's
+  [user-data script documentation](https://github.com/canonical/cloud-init/blob/main/doc/rtd/explanation/format/user-data-script.rst)
+  and [gzip handling](https://github.com/canonical/cloud-init/blob/main/cloudinit/user_data.py).
 - [BytePlus SDK v1.0.68](https://github.com/byteplus-sdk/byteplus-go-sdk-v2/tree/v1.0.68/service)
   for signed ECS/VPC/storage preflight and root command invocation.
 - [Registry V2 API](https://github.com/distribution/distribution/blob/main/docs/content/spec/api.md)

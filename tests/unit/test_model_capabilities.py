@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 import pytest
-from pydantic import ValidationError
 
 from ark_mcp.config.model_capabilities import (
     ImageCapabilities,
@@ -164,7 +163,7 @@ class TestPromptOptimizationDefaults:
         from ark_mcp.config.env import refresh_settings
 
         monkeypatch.setenv("SEEDREAM_PROMPT_OPTIMIZATION_MODE", "turbo")
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValueError, match="SEEDREAM_PROMPT_OPTIMIZATION_MODE"):
             refresh_settings()
 
     def test_family_without_default_uses_provider_mode(self) -> None:

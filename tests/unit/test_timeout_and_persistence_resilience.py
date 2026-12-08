@@ -18,7 +18,13 @@ from ark_mcp.domain.errors import NormalizedProviderError, ProviderError
 from ark_mcp.domain.models import VariationResult
 from ark_mcp.providers.modelark.client import ModelArkGateway
 from ark_mcp.providers.retry import RetryPolicy, call_with_retry
-from ark_mcp.runtime import billed_provider_slot, close_runtime_services, create_runtime_services
+from ark_mcp.runtime import (
+    CostEstimate,
+    billed_provider_slot,
+    close_runtime_services,
+    create_runtime_services,
+    get_principal,
+)
 from ark_mcp.security.safe_downloader import SafeDownloader, SafeDownloadError
 from ark_mcp.tools._parallel import VariationProgress, run_variation_batch
 from ark_mcp.tools._persistence import (
@@ -207,6 +213,59 @@ async def test_cancellation_while_waiting_for_slot_releases_reservation(
     for _ in held:
         semaphore.release()
     assert ledger.events == ["reserve", "release"]
+
+
+@pytest.mark.parametrize("completed", [True, False])
+async def test_cancellation_while_settling_preserves_final_budget_result(
+    completed: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ARTIFACT_DIR", str(tmp_path / "artifacts"))
+    monkeypatch.setenv("ARTIFACT_BACKEND", "filesystem")
+    monkeypatch.setenv("DAILY_BUDGET_USD", "0.10")
+    get_settings.cache_clear()
+    runtime = await create_runtime_services(get_settings())
+    ctx = FakeContext(lifespan_context={"runtime": runtime})
+    ledger = runtime.budget_ledger
+    waiting_to_settle = asyncio.Event()
+    lock = ledger._lock
+
+    async def call() -> None:
+        async with billed_provider_slot(
+            ctx, provider="modelark", product="understanding", estimated_cost_usd=0.08
+        ) as record_cost:
+            await lock.acquire()
+            waiting_to_settle.set()
+            if completed:
+                record_cost(0.02)
+            else:
+                raise _provider_error("BAD_REQUEST", retryable=False)
+
+    pending = asyncio.create_task(call())
+    held = False
+    try:
+        await asyncio.wait_for(waiting_to_settle.wait(), timeout=5)
+        held = True
+        await asyncio.sleep(0)
+        pending.cancel()
+        await asyncio.sleep(0)
+        lock.release()
+        held = False
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+
+        remaining = 0.07 if completed else 0.10
+        reservation = await ledger.reserve(
+            get_principal(ctx), CostEstimate(product="understanding", amount_usd=remaining)
+        )
+        await ledger.release(reservation)
+    finally:
+        if held:
+            lock.release()
+        if not pending.done():
+            pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+        await close_runtime_services(runtime)
+        get_settings.cache_clear()
 
 
 # --- 1.2 variation batch -------------------------------------------------------

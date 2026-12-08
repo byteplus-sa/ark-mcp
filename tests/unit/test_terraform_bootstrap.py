@@ -176,7 +176,7 @@ def test_activate_runs_only_after_preflight_checks(tmp_path: Path) -> None:
     commands = tmp_path / "commands"
     commands.mkdir()
     log = tmp_path / "operations"
-    for name in ("id", "mountpoint", "python3", "install", "docker", "systemctl"):
+    for name in ("id", "python3", "install", "docker", "systemctl"):
         executable = commands / name
         body = "printf '0\\n'" if name == "id" else 'printf "%s\\n" "$0 $*" >> "$COMMAND_LOG"'
         executable.write_text(f"#!/bin/sh\n{body}\n")
@@ -190,7 +190,7 @@ def test_activate_runs_only_after_preflight_checks(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stderr
     operations = log.read_text()
-    assert operations.index("mountpoint") < operations.index("check_env.py")
+    assert operations.index("--verify-mounted") < operations.index("check_env.py")
     assert operations.index("check_env.py") < operations.index("config --quiet")
     assert operations.index("config --quiet") < operations.index("restart ark-mcp.service")
     assert "-o 1001 -g 1001 /srv/ark-mcp/ark-state" in operations
@@ -201,7 +201,7 @@ def test_activate_refuses_to_start_without_persistent_mount(tmp_path: Path) -> N
     commands.mkdir()
     for name, body in {
         "id": "printf '0\\n'",
-        "mountpoint": "exit 1",
+        "python3": "exit 1",
         "docker": "echo 'UNEXPECTED_DOCKER_CALL'; exit 91",
         "systemctl": "echo 'UNEXPECTED_SYSTEMCTL_CALL'; exit 92",
     }.items():
@@ -226,8 +226,7 @@ def test_activate_does_not_start_services_when_environment_check_fails(tmp_path:
     commands.mkdir()
     for name, body in {
         "id": "printf '0\\n'",
-        "mountpoint": "exit 0",
-        "python3": "echo 'Configuration rejected' >&2; exit 1",
+        "python3": "if [ \"$2\" = --verify-mounted ]; then exit 0; fi\necho 'Configuration rejected' >&2; exit 1",
         "install": "echo 'UNEXPECTED_DIRECTORY_WRITE'; exit 91",
         "docker": "echo 'UNEXPECTED_DOCKER_CALL'; exit 92",
         "systemctl": "echo 'UNEXPECTED_SYSTEMCTL_CALL'; exit 93",
@@ -266,14 +265,15 @@ def test_docker_and_application_wait_for_persistent_storage() -> None:
     for filename in ("docker-storage.conf", "ark-mcp.service"):
         content = (SCRIPTS / filename).read_text()
         assert "RequiresMountsFor=/srv/ark-mcp" in content
-        assert "ExecStartPre=/usr/bin/mountpoint -q /srv/ark-mcp" in content
+        assert (
+            "ExecStartPre=/usr/bin/python3 /opt/ark-mcp/prepare_state.py --verify-mounted"
+            in content
+        )
         assert (
             "ExecStartPre=/usr/bin/python3 /opt/ark-mcp/check_env.py /srv/ark-mcp/config/.env"
             in content
         )
-        assert content.index("ExecStartPre=/usr/bin/mountpoint") < content.index(
-            "ExecStartPre=/usr/bin/python3"
-        )
+        assert content.index("--verify-mounted") < content.index("/opt/ark-mcp/check_env.py")
     content = (SCRIPTS / "ark-mcp.service").read_text()
     assert "--no-build" in content
     assert "TimeoutStopSec=720" in content
