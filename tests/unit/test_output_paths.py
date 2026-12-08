@@ -109,6 +109,32 @@ def test_overwrite_replaces(root: Path) -> None:
     assert not [p for p in root.iterdir() if p.name.startswith(".tmp_")]
 
 
+@pytest.mark.parametrize("portable", [False, True])
+def test_explicit_overwrite_replaces_unreadable_regular_file(
+    root: Path, monkeypatch: pytest.MonkeyPatch, portable: bool
+) -> None:
+    if portable:
+        monkeypatch.setattr(output_paths, "_DIR_FD_SUPPORTED", False)
+    target = root / "unreadable.bin"
+    target.write_bytes(b"previous")
+    open_file = os.open
+
+    def file_open(
+        path: str | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        if Path(path).name == target.name and not flags & (os.O_WRONLY | os.O_RDWR):
+            raise PermissionError("Reading the old file is denied.")
+        return open_file(path, flags, mode, dir_fd=dir_fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(output_paths.os, "open", file_open)
+        with pytest.raises(OutputPathError, match="already exists"):
+            write_output_file(target, b"updated", roots=[root], overwrite=False)
+        result = write_output_file(target, b"updated", roots=[root], overwrite=True)
+    assert result.status == "overwritten"
+    assert target.read_bytes() == b"updated"
+
+
 def test_parent_swapped_for_symlink_after_validation_is_refused(root: Path, tmp_path: Path) -> None:
     dest = resolve_output_path(str(root / "sub" / "f.bin"), roots=[root], kind="file")
     outside = tmp_path / "outside"

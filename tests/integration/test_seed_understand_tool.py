@@ -23,6 +23,7 @@ from ark_mcp.runtime import BudgetExceededError, BudgetLedger, CostEstimate, get
 from ark_mcp.tools.seed_understand import (
     SeedUnderstandInput,
     SeedUnderstandOutput,
+    UnderstandingResponseFormat,
     seed_understand,
 )
 from tests.fixtures.fake_context import FakeContext
@@ -371,3 +372,47 @@ class TestSeedUnderstandTool:
         assert isinstance(result, SeedUnderstandOutput)
         assert captured_request[0].thinking.type == "enabled"
         assert captured_request[0].reasoning_effort == "medium"
+
+    async def test_json_retry_keeps_answer_when_daily_budget_blocks_retry(
+        self, fake_ctx: FakeContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        runtime = fake_ctx.lifespan_context["runtime"]
+        original_ledger = runtime.budget_ledger
+        ledger = BudgetLedger(tmp_path / "json-retry-budget.sqlite3", daily_limit_usd=0.11)
+        runtime.budget_ledger = ledger
+        calls: list[ChatCompletionProviderRequest] = []
+
+        async def generate(
+            service: SeedUnderstandingService, request: ChatCompletionProviderRequest
+        ) -> tuple[ChatCompletionProviderResponse, str | None]:
+            calls.append(request)
+            return ChatCompletionProviderResponse.model_validate(
+                {
+                    "id": "first-answer",
+                    "choices": [
+                        {"message": {"content": "A short answer."}, "finish_reason": "stop"}
+                    ],
+                    "usage": {"prompt_tokens": 8, "completion_tokens": 7000, "total_tokens": 7008},
+                }
+            ), "first-request"
+
+        monkeypatch.setattr(SeedUnderstandingService, "generate", generate)
+        try:
+            result = await seed_understand(
+                SeedUnderstandInput(
+                    prompt="Return a JSON summary.",
+                    response_format=UnderstandingResponseFormat(type="json_object"),
+                    json_retry=1,
+                ),
+                fake_ctx,
+            )
+            assert isinstance(result, SeedUnderstandOutput)
+            assert len(calls) == result.attempts == 1
+            assert result.completion_id == "first-answer"
+            assert result.request_id == "first-request"
+            assert result.usage.total_tokens == 7008
+            assert result.choices[0].content == "A short answer."
+            assert result.choices[0].schema_violation is not None
+        finally:
+            runtime.budget_ledger = original_ledger
+            await ledger.close()

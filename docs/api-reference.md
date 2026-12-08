@@ -1076,7 +1076,7 @@ automatically; 429 and 5xx responses are retried.
 | `model` | string | No | Configured Seed 2.1 model | Must be in capability registry |
 | `reasoning_effort` | `"low"` \| `"medium"` \| `"high"` | No | `"medium"` | Depth of deep thinking; always sent |
 | `response_format` | UnderstandingResponseFormat | No | — | JSON / JSON Schema, enforced provider-side |
-| `json_retry` | integer | No | `0` | 0-2 extra billed attempts on a JSON parse/validation failure; skipped when `finish_reason="length"` |
+| `json_retry` | integer | No | `0` | 0-2 extra billed attempts on a JSON parse or validation failure with budget available. The server skips retries for truncated answers. |
 | `save_to` | string | No | — | Absolute file path; stdio only, inside an output root; validated before billing |
 | `overwrite` | boolean | No | `false` | Replace an existing `save_to` file with different content |
 | `return_content` | `"full"` \| `"summary"` \| `"none"` | No | `"full"` | `summary` inlines the first 2,000 characters; `none` inlines nothing |
@@ -1111,7 +1111,7 @@ answer inline.
 | `completion_id` | string \| null | Provider completion ID |
 | `choices` | list[UnderstandingChoice] | Final answers; see below |
 | `usage` | UnderstandingUsage | Token usage summed over all attempts |
-| `attempts` | integer | 1 plus any `json_retry` attempts used |
+| `attempts` | integer | Completions that produced an answer, including successful retry calls |
 | `saved_path` | string \| null | Absolute path written for `save_to` |
 | `saved_bytes` | integer \| null | Size of the written file |
 | `request_id` | string \| null | Provider request ID |

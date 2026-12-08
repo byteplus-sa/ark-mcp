@@ -28,6 +28,7 @@ _INVENTORY_TIMEOUT_SECONDS = 10
 _JSON_STRING_CHUNK = 64 * 1024
 _GATES: WeakKeyDictionary[Docket, asyncio.Lock] = WeakKeyDictionary()
 _TERMINAL_RUN_STATES = frozenset({b"cancelled", b"completed", b"failed"})
+_REDIS_GLOB_ESCAPES = str.maketrans({character: "\\" + character for character in "\\*?[]"})
 
 
 class _RedisLengthCommands(Protocol):
@@ -88,17 +89,22 @@ async def _check_backend_capacity(docket: Docket, incoming_bytes: int) -> None:
     jobs: dict[str, list[str]] = {}
     seen: set[bytes] = set()
     runs_prefix = docket.key("runs:")
+    wire_prefix = docket.key("fastmcp:task:")
+    patterns = (
+        f"{wire_prefix.translate(_REDIS_GLOB_ESCAPES)}*:args",
+        f"{runs_prefix.translate(_REDIS_GLOB_ESCAPES)}*",
+    )
     memory_backend = docket.url.startswith("memory://")
 
     async with docket.redis() as redis:
-        for pattern in (docket.key("fastmcp:task:*:args"), f"{runs_prefix}*"):
+        for pattern in patterns:
             async for key in redis.scan_iter(match=pattern, count=64):
                 if key in seen:
                     continue
                 seen.add(key)
                 if len(seen) > _MAX_INVENTORY_KEYS:
                     raise ToolError("Background job capacity could not be verified.")
-                name = key.decode("ascii")
+                name = key.decode()
                 if name.startswith(runs_prefix):
                     task = parse_task_key(name.removeprefix(runs_prefix))
                     prefix = task_redis_prefix(task["task_scope"])

@@ -31,7 +31,7 @@ from ark_mcp.observability.logger import warning as log_warning
 from ark_mcp.providers.modelark.schemas import ChatCompletionProviderResponse
 from ark_mcp.providers.modelark.understanding import SeedUnderstandingService
 from ark_mcp.providers.retry import RetryPolicy, call_with_retry
-from ark_mcp.runtime import billed_provider_slot
+from ark_mcp.runtime import BudgetExceededError, billed_provider_slot
 from ark_mcp.security.output_paths import (
     OutputPathError,
     validate_output_target,
@@ -133,8 +133,9 @@ class UnderstandingOptions(BaseModel):
         ge=0,
         le=2,
         description=(
-            "Extra billed attempts when a JSON answer fails to parse or validate. Not retried "
-            "after finish_reason='length'; raise max_tokens instead."
+            "Extra billed attempts when a JSON answer fails to parse or validate. If budget "
+            "blocks a retry, the previous answer is returned. For truncated answers "
+            "(finish_reason='length'), raise max_tokens."
         ),
     )
     save_to: str | None = Field(
@@ -369,6 +370,16 @@ async def run_understanding[OutputT: SeedUnderstandOutput](
                             )
                         )
                     response = attempt_response
+            except BudgetExceededError:
+                if not checked:
+                    raise
+                log_warning(
+                    "understanding_retry_budget_exhausted_keeping_previous",
+                    model=model_id,
+                    attempt=attempts,
+                )
+                attempts -= 1
+                break
             except ProviderError as exc:
                 if audio_rejection_fallback is not None and not checked and not fallback_used:
                     fallback_used = True

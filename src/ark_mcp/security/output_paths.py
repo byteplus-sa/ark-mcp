@@ -213,6 +213,12 @@ def _require_regular_destination(info: os.stat_result) -> None:
         raise OutputPathError("An existing output destination must be a regular file.")
 
 
+def _require_same_regular_destination(before: os.stat_result, current: os.stat_result) -> None:
+    _require_regular_destination(current)
+    if not os.path.samestat(before, current):
+        raise OutputPathError("Output destination changed while it was being opened.")
+
+
 def _existing_output_matches(
     name: str | Path, data: bytes, *, dir_fd: int | None = None
 ) -> bool | None:
@@ -233,11 +239,15 @@ def _existing_output_matches(
         fd = os.open(name, flags, dir_fd=dir_fd)
     except FileNotFoundError:
         return None
+    except PermissionError:
+        # An explicit replace only needs directory access. Recheck the entry
+        # before treating the unreadable file as different.
+        current = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        _require_same_regular_destination(before, current)
+        return False
     try:
         opened = os.fstat(fd)
-        _require_regular_destination(opened)
-        if not os.path.samestat(before, opened):
-            raise OutputPathError("Output destination changed while it was being opened.")
+        _require_same_regular_destination(before, opened)
         if opened.st_size != len(data):
             return False
 

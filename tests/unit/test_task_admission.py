@@ -33,26 +33,32 @@ def test_input_size_matches_task_backend_json_encoding() -> None:
     assert task_admission._json_size(arguments) == len(json.dumps(arguments).encode())
 
 
-async def test_retained_execution_input_counts_after_args_expire(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("wire_args_present", [False, True])
+async def test_retained_input_counts_after_restart_with_custom_namespace(
+    monkeypatch: pytest.MonkeyPatch, wire_args_present: bool
 ) -> None:
     monkeypatch.setattr(task_admission, "_MAX_RETAINED_INPUT_BYTES", 30)
-    async with Docket(name="retained-execution-input", url="memory://") as previous:
-        key = previous.runs_key(build_task_key(None, "retained-job", "tool", "example"))
+    namespace = f"retained-[studio]-音-{wire_args_present}"
+    async with Docket(name=namespace, url="memory://") as previous:
+        task_id = "retained-job"
+        args_key = previous.key(f"{task_redis_prefix(None)}:{task_id}:args")
+        key = previous.runs_key(build_task_key(None, task_id, "tool", "example"))
         async with previous.redis() as redis:
             await redis.hset(
                 key,
                 mapping={"state": "completed", "args": b"stored args", "kwargs": b"stored kwargs"},
             )
+            if wire_args_present:
+                await redis.set(args_key, json.dumps({"input": "A retained tone."}))
 
-    async with Docket(name="retained-execution-input", url="memory://") as docket:
+    async with Docket(name=namespace, url="memory://") as docket:
         enqueue = AsyncMock(return_value="accepted")
         with pytest.raises(ToolError, match="input capacity reached"):
             await task_admission.admit_background_task(_context(docket), {"input": "tone"}, enqueue)
         enqueue.assert_not_awaited()
 
         async with docket.redis() as redis:
-            await redis.delete(key)
+            await redis.delete(key, args_key)
 
         assert (
             await task_admission.admit_background_task(_context(docket), {"input": "tone"}, enqueue)
