@@ -4,6 +4,18 @@ Release entries below are historical records, not current setup instructions.
 For the removal of JWT authentication and migration to shared-key HTTP, see
 [breaking-change migration](self-hosting.md#breaking-change-migration).
 
+## [0.7.0](https://github.com/byteplus-sa/ark-mcp/compare/v0.6.1...v0.7.0) (2026-12-20)
+
+
+### Features
+
+* Select Seedance 2.6 or 2.6 Flash preview in `seedance_create_task`. Regular 2.5 remains the default. Explicit model bindings must include the new IDs. [#148](https://github.com/byteplus-sa/ark-mcp/pull/148)
+
+
+### Bug Fixes
+
+* `gen_task_get` now returns provider-reported resolution, duration, aspect ratio and audio settings for Seedance tasks. ([d8934e7](https://github.com/byteplus-sa/ark-mcp/commit/d8934e78a437f2250571c7150ecba00c7e2b4e68))
+
 ## [0.6.1](https://github.com/byteplus-sa/ark-mcp/compare/v0.6.0...v0.6.1) (2026-12-08)
 
 
