@@ -147,8 +147,10 @@ and `mp4` or `mov` as output formats.
 **Seedance 2.6 Flash is a preview.** The [Flash model page](https://ai.byteplus.com/ark/region:ap-southeast-1/model/detail?name=dreamina-seedance-2-6-flash)
 lists 720p and 1080p, 4–30 seconds, and reference, edit and extension tasks.
 The [create-task API](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/create-video-generation-task-api)
-lists Flash API access as forthcoming (checked 2026-12-20). Until access is
-confirmed, use `dry_run=true`. For 2.6 Flash, reference counts, audio-only
+lists Flash API access as forthcoming (checked 2026-12-20). A Singapore
+smoke test on that date generated and retrieved a four-second 720p silent
+video from text on each 2.6 model. Access can vary by account. Use
+`dry_run=true` until access is confirmed. For 2.6 Flash, reference counts, audio-only
 input, explicit task hints and format choices follow 2.5 Flash for local
 validation. Provider acceptance of those options is unverified.
 `ark_list_models` flags this in `video.availability_note` for every

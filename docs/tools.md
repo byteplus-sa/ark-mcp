@@ -1064,7 +1064,7 @@ Each `GenTask` contains:
 | `error` | Provider failure `code` and `message` when failed |
 | `usage` | Token usage reported by the provider |
 | `draft` | `true` for a Seedance Draft task (480p preview); pass `task_id` as `draft_task_id` within 14 days of creation (7 if created before 2026-10-28 10:00 UTC+8). |
-| `settings` | Video generation settings echoed by the provider when available |
+| `settings` | Provider-reported generation settings such as resolution, duration, ratio and audio. Non-null top-level values take precedence over nested content |
 | `queue` | Server-derived queue timing for a queued or running video task (below); `null` once finished |
 
 Each `TaskOutputFile` carries `role`, the expiring provider `source_url`

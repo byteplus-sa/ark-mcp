@@ -74,7 +74,7 @@ class GenTask(BaseModel):
     )
     settings: SeedanceTaskSettings | None = Field(
         None,
-        description="Video generation settings echoed by the provider.",
+        description="Provider generation settings. Top-level values take precedence over nested content.",
     )
     queue: SeedanceQueueInfo | None = Field(
         None,
@@ -207,6 +207,9 @@ def build_gen_task(
     error = None
     if task.error and (task.error.code or task.error.message):
         error = TaskError(code=task.error.code or None, message=task.error.message)
+    # ModelArk can echo settings beside content. Only merge declared settings,
+    # and keep nested values when a top-level field is absent or null.
+    settings = task.model_dump(include=set(SeedanceTaskSettings.model_fields), exclude_none=True)
     return GenTask(
         task_id=task.id,
         model=task.model,
@@ -218,6 +221,6 @@ def build_gen_task(
         error=error,
         usage=task_usage(task),
         draft=task.draft,
-        settings=SeedanceTaskSettings.model_validate(task.content or {}),
+        settings=SeedanceTaskSettings.model_validate({**(task.content or {}), **settings}),
         queue=queue_info(task),
     )

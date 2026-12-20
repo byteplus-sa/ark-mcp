@@ -116,6 +116,34 @@ def _download(body: bytes, content_type: str, url: str) -> Any:
 
 
 class TestGenTaskGet:
+    async def test_poll_merges_top_level_seedance_settings_with_content(
+        self, fake_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        task = _task(
+            "t-settings",
+            "succeeded",
+            model="dreamina-seedance-2-6-261215",
+            resolution="720p",
+            duration=4,
+            generate_audio=False,
+            return_last_frame=False,
+            priority=0,
+            content={"video_url": VIDEO_URL, "ratio": "16:9", "resolution": "1080p"},
+        )
+        _serve(monkeypatch, [task])
+
+        result = await gen_task_get(GenTaskGetInput(task_ids=[task.id]), fake_ctx)
+
+        assert isinstance(result, GenTaskGetOutput)
+        settings = result.tasks[0].settings
+        assert settings is not None
+        assert (settings.resolution, settings.duration, settings.ratio) == ("720p", 4, "16:9")
+        assert settings.generate_audio is False
+        assert settings.return_last_frame is False
+        assert settings.priority == 0
+        assert settings.omni_reference_task_type is None
+        assert str(result.tasks[0].outputs[0].source_url) == VIDEO_URL
+
     async def test_list_entry_without_model_refetches_task_details(
         self, test_env: None, fake_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
     ) -> None:

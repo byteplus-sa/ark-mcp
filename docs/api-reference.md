@@ -1350,7 +1350,7 @@ Returns `GenTaskGetOutput`:
 | `error` | TaskError \| null | Provider `code` and `message` when failed |
 | `usage` | TaskUsage \| null | `prompt_tokens`, `completion_tokens`, `total_tokens` when reported |
 | `draft` | boolean \| null | `true` for a Seedance Draft task (480p preview); once it has succeeded, pass its `task_id` as `draft_task_id` within 14 days of `created_at` (7 if created before 2026-10-28 10:00 UTC+8) |
-| `settings` | SeedanceTaskSettings \| null | Video generation settings echoed by the provider when available |
+| `settings` | SeedanceTaskSettings \| null | Provider-reported generation settings such as resolution, duration, ratio and audio. Non-null top-level values take precedence over nested content |
 | `queue` | SeedanceQueueInfo \| null | Server-derived queue timing for a queued or running video task; `null` once finished |
 
 Without persistence, each output carries its expiring `source_url` and

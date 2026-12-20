@@ -180,6 +180,7 @@ class GenerationTaskResponse(BaseModel):
     service_tier: str | None = None
     execution_expires_after: int | None = None
     generate_audio: bool | None = None
+    return_last_frame: bool | None = None
     draft: bool | None = None
     priority: int | None = None
 
