@@ -32,7 +32,7 @@ client is missing tools and that warning is absent, look at
 | `SEEDANCE_DEFAULT_MODEL` | `dreamina-seedance-2-5-260628` | Default video model/endpoint ID used by `seedance_create_task` when `model` is omitted (Seedance 2.5; was 2.0 before the tool consolidation, see the [upgrade note](#seedance-default-model-upgrade-note)) |
 | `SEED_UNDERSTANDING_DEFAULT_MODEL` | `dola-seed-2-1-turbo-260628` | Default understanding model/endpoint ID. Set to `dola-seed-evolving` to use the latest Pro-tier model (auto-resolves to family `pro`, no `SEED_UNDERSTANDING_MODEL_FAMILY` needed) |
 | `SEEDREAM_MODEL_FAMILY` | empty | Family for a custom default: `seedream_5_5`, `pro`, `lite`, or `4x` |
-| `SEEDANCE_MODEL_FAMILY` | empty | Family for a custom default: `standard`, `fast`, `mini`, `seedance_2_5` (through 4K), or `seedance_2_5_flash` (480p/720p, no Draft) |
+| `SEEDANCE_MODEL_FAMILY` | empty | Choose a custom default family from `standard`, `fast`, `mini`, `seedance_2_5`, `seedance_2_5_flash`, `seedance_2_6`, or `seedance_2_6_flash` |
 | `SEED_UNDERSTANDING_MODEL_FAMILY` | empty | Family for a custom default: `pro` or `turbo` |
 | `SEEDREAM_MODEL_BINDINGS` | empty | JSON list of `{model_id, family}` bindings |
 | `SEEDANCE_MODEL_BINDINGS` | empty | JSON list of `{model_id, family}` bindings |
@@ -97,8 +97,8 @@ must be one of the bound IDs.
 
 | Your configuration | Result after upgrading |
 |---|---|
-| No `SEEDANCE_MODEL_BINDINGS`, no `SEEDANCE_DEFAULT_MODEL` | Regular Seedance 2.5 and Flash are bound automatically; regular 2.5 is the default |
-| `SEEDANCE_DEFAULT_MODEL` set explicitly, bindings empty | The selected model remains the default; Flash is also bound unless it is the selected default |
+| No `SEEDANCE_MODEL_BINDINGS`, no `SEEDANCE_DEFAULT_MODEL` | Regular 2.5 remains the default. The server also binds 2.5 Flash, 2.6 and 2.6 Flash (preview) |
+| `SEEDANCE_DEFAULT_MODEL` set explicitly, bindings empty | The server binds the selected default plus 2.5 Flash, 2.6 and 2.6 Flash (preview), skipping duplicate IDs |
 | `SEEDANCE_MODEL_BINDINGS` lists only a Seedance 2.0 model and `SEEDANCE_DEFAULT_MODEL` is unset | **Startup fails** because the default model is missing from the configured bindings. |
 
 **Fix** for the failing case: set `SEEDANCE_DEFAULT_MODEL` to the bound 2.0 ID
@@ -115,6 +115,28 @@ SEEDANCE_MODEL_BINDINGS=[{"model_id":"dreamina-seedance-2-0-260128","family":"st
 
 Callers then choose a model per request with `model`, taking an exact ID from
 `ark_list_models(kind='video')`.
+
+### Seedance 2.6 and 2.6 Flash
+
+**Choose the model per request** with `seedance_create_task`. Empty bindings
+include both IDs. For a custom endpoint, use its exact ID and the matching family.
+
+| Model | Built-in ID | Family | Resolutions |
+|---|---|---|---|
+| Seedance 2.6 | `dreamina-seedance-2-6-261215` | `seedance_2_6` | 720p, 1080p, 4K |
+| Seedance 2.6 Flash (preview) | `dreamina-seedance-2-6-flash-261215` | `seedance_2_6_flash` | 720p, 1080p |
+
+Both accept 4–30 seconds or `-1` for automatic duration. Only regular 2.5
+supports Draft mode. **Use `dry_run=true` for 2.6 Flash until you confirm
+API access.** See the [preview limits](models.md#video-capabilities-videocapabilities).
+
+A non-empty `SEEDANCE_MODEL_BINDINGS` replaces the automatic list. For
+example, to keep regular 2.5 as the default and expose just the two 2.6
+models alongside it, use this configuration.
+
+```dotenv
+SEEDANCE_MODEL_BINDINGS=[{"model_id":"dreamina-seedance-2-5-260628","family":"seedance_2_5"},{"model_id":"dreamina-seedance-2-6-261215","family":"seedance_2_6"},{"model_id":"dreamina-seedance-2-6-flash-261215","family":"seedance_2_6_flash"}]
+```
 
 ### Seedance 2.5 4K
 
@@ -141,18 +163,16 @@ lifecycle. It supports 480p/720p, 4-30 seconds, 10 image / 5 video / 5 audio
 references, audio-only input, reference/edit/extend task types, and MP4/MOV.
 It does not support 1080p, 4K, `draft`, or `draft_task_id`.
 
-With empty bindings, Flash is added alongside the selected default. Regular
-2.5 remains the default for omitted `model`. A non-empty
-`SEEDANCE_MODEL_BINDINGS` remains authoritative; add Flash explicitly there:
+To expose only regular 2.5 and 2.5 Flash, use an explicit list.
 
 ```dotenv
 SEEDANCE_MODEL_BINDINGS=[{"model_id":"dreamina-seedance-2-5-260628","family":"seedance_2_5"},{"model_id":"dreamina-seedance-2-5-flash-261115","family":"seedance_2_5_flash"}]
 ```
 
-To use a custom Flash endpoint, bind its ID to `seedance_2_5_flash`. Listing
+To use a custom 2.5 Flash endpoint, bind its ID to `seedance_2_5_flash`. Listing
 the model does not prove provider activation or account entitlement. No new
-feature flag is required. Flash cost previews currently reuse the static
-2.5 per-task fallback, not its token-based provider price.
+feature flag is required. Both 2.6 models and 2.5 Flash reuse the static
+2.5 per-task estimate. Actual token charges vary.
 
 Credentials are startup-only. If a provider key is absent, its tools are not
 registered. Provider base URLs must use HTTPS, include a hostname, and must

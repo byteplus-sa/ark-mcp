@@ -44,6 +44,8 @@ class TestCapabilityRegistry:
             ModelFamily.SEEDANCE_2_MINI,
             ModelFamily.SEEDANCE_2_5,
             ModelFamily.SEEDANCE_2_5_FLASH,
+            ModelFamily.SEEDANCE_2_6,
+            ModelFamily.SEEDANCE_2_6_FLASH,
         )
 
     def test_invalid_image_model_raises(self) -> None:

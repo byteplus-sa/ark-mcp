@@ -225,7 +225,7 @@ server was constructed with explicit settings instead of environment defaults.
 | `COST_PER_IMAGE` | `0.03` USD |
 | `COST_PER_AUDIO_SECOND` | `0.0031` USD |
 | `COST_PER_TTS_MILLION_CHARACTERS` | `20.0` USD; includes SSML/audio tags |
-| `COST_PER_VIDEO_TASK` | `0.07` USD (`0.35` for Seedance 2.5) |
+| `COST_PER_VIDEO_TASK` / `COST_PER_VIDEO_TASK_2_5` | `0.07` USD for 2.0 / `0.35` USD for Seedance 2.5 and 2.6, including Flash |
 | `COST_PER_STT_SECOND` | `0.0006` USD |
 | `COST_UNDERSTANDING_INPUT_PER_MTOK` / `_OUTPUT_PER_MTOK` | `0.50` / `3.00` USD |
 | `DEFAULT_MAX_CONCURRENT` | `5` |
@@ -238,12 +238,12 @@ server was constructed with explicit settings instead of environment defaults.
 | `"understanding"` | Live: `InferencePrompt` and `InferenceCompletion` per-K-token prices scaled to millions of tokens. Built-in: the per-Mtok constants. Uses `prompt_tokens` and `max_tokens`, rounded up to one micro-dollar |
 | `"audio"` | `round(variations * max(duration_seconds, 10) * 0.0031, 2)` — **floor of 10 seconds per variation** |
 | `"tts"` | `round(characters * 20 / 1000000, 6)` for one synthesis; counts the supplied text or complete SSML, not inferred audio duration |
-| `"video"` | `round(variations * 0.07, 2)` (Seedance 2.5 uses `0.35`); live video prices are token-based and not yet used |
+| `"video"` | `round(variations * rate, 2)` using the static family rate. Actual billing depends on token usage |
 | `"stt"` | Built-in per-second rate with a 10 second floor |
 | (any other) | `0.0` |
 
 > Live prices are looked up by model ID. Built-in video estimates retain the
-> selected model family's rate, including Seedance 2.5.
+> selected model family's rate, including for custom Seedance endpoints.
 
 ## Provider task ownership (`SQLiteTaskOwnershipStore`)
 

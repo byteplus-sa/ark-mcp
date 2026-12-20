@@ -150,7 +150,7 @@ class SeedanceAudioInput(MediaSource):
 OmniReferenceTaskType = Literal["auto", "reference", "edit", "extend"]
 
 OMNI_REFERENCE_TASK_TYPE_DESCRIPTION = (
-    "Seedance 2.5 task type: 'auto' (inferred, default), 'reference', 'edit' or 'extend'. "
+    "Seedance 2.5/2.6 task type: 'auto' (inferred, default), 'reference', 'edit' or 'extend'. "
     "'edit' and 'extend' need a reference video and ratio omitted or 'adaptive'; 'edit' also "
     "needs duration omitted or -1. Write the prompt to match the type or the task fails "
     "with TaskTypeMismatch."
@@ -168,7 +168,7 @@ def task_type_constraint_violations(
     has_videos: bool,
     image_roles: list[str | None],
 ) -> list[str]:
-    """Return every documented Seedance 2.5 task-type constraint the request breaks.
+    """Return every documented Seedance 2.5/2.6 task-type constraint the request breaks.
 
     The provider rejects these combinations with
     ``InvalidParameter.TaskTypeConstraint`` after billing a submission slot, so

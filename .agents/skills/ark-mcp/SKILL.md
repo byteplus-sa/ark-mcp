@@ -1,6 +1,6 @@
 ---
 name: ark-mcp
-description: Use the BytePlus Ark Seed multimodal MCP server to generate images (Seedream), full-scene audio (Seed Audio), text-to-speech (Seed TTS 3.0), video (Seedance 2.0, regular 2.5 with 4K, and 2.5 Flash at 480p/720p) and OmniHuman avatar video; understand images, video and audio; transcribe speech; manage the asset library; look up existing moderation block reasons through trusted local foreground calls. Flow - ark_list_models for exact model IDs and limits, then one create tool per product through ark_job_submit (supported variations, dry_run), then gen_task_get or omnihuman_get_task to poll provider tasks, then seed_media_* for artifacts.
+description: Use the BytePlus Ark Seed multimodal MCP server to generate images (Seedream), full-scene audio (Seed Audio), text-to-speech (Seed TTS 3.0), video (Seedance 2.0, 2.5, 2.6 and Flash variants) and OmniHuman avatar video; understand images, video and audio; transcribe speech; manage the asset library; look up existing moderation block reasons through trusted local foreground calls. Flow - ark_list_models for exact model IDs and limits, then one create tool per product through ark_job_submit (supported variations, dry_run), then gen_task_get or omnihuman_get_task to poll provider tasks, then seed_media_* for artifacts.
 ---
 
 # Ark Seed Multimodal MCP Server
@@ -19,7 +19,7 @@ stdio for administration. Provider keys stay on the server. Setup and rotation:
 
 | Product | Create tool | Poll / result | Enabled by |
 |---|---|---|---|
-| **Seedance** video (2.0, regular 2.5 with 4K, and 2.5 Flash) | `seedance_create_task` | `gen_task_get`, `gen_task_list`, `gen_task_cancel_or_delete` | `BYTEPLUS_MODELARK_API_KEY` |
+| **Seedance** video (2.0, 2.5, 2.6 and Flash variants) | `seedance_create_task` | `gen_task_get`, `gen_task_list`, `gen_task_cancel_or_delete` | `BYTEPLUS_MODELARK_API_KEY` |
 | **Seedream** images (generate and edit) | `seedream_generate_image` | artifacts in the result | `BYTEPLUS_MODELARK_API_KEY` |
 | **Seed Audio 1.0** | `seed_audio_generate` | audio artifact in the result | `BYTEPLUS_SEED_SPEECH_API_KEY` |
 | **Seed Audio 1.5** | `seed_audio_generate` | audio tracks, optional video artifact and subtitle links | `BYTEPLUS_MODELARK_API_KEY` |
@@ -103,17 +103,21 @@ flowchart LR
   that points to `ark_list_models`; fix them all, or use `dry_run`.
 - `SEEDANCE_DEFAULT_MODEL` is Seedance 2.5. Use `resolution="4k"` on that
   model for ordinary generation or a Draft final.
-- **Flash** uses `model="dreamina-seedance-2-5-flash-261115"` on the same tool,
-  with 480p/720p and no Draft. Empty bindings include it automatically;
-  explicit binding lists must add it themselves. Discovery does not prove
-  account activation; custom Flash endpoints use family `seedance_2_5_flash`.
+- **2.6** uses `dreamina-seedance-2-6-261215` at 720p, 1080p or 4K.
+  **2.6 Flash** uses `dreamina-seedance-2-6-flash-261215` at 720p or 1080p.
+  Both accept 4–30 seconds and reject Draft. Flash API access is forthcoming.
+  Check `video.availability_note` and use `dry_run` until access is confirmed.
+- **2.5 Flash** uses `dreamina-seedance-2-5-flash-261115` at 480p/720p without Draft.
+  Empty bindings add 2.5 Flash and both 2.6 variants alongside the selected
+  default. Explicit binding lists control which IDs are available.
+  See [models and limits](references/models-and-limits.md) for endpoint families.
 - `variations`: Seedance 1-5 (separate billed tasks, `tasks[]`), Seedream 1-10
   (`summary`), Seed Audio 1.0 1-5 (`summary`). Failures are per variation. Seedream
   `seed` is the base seed (`N, N+1, ...`); `max_images` and `variations > 1`
   are mutually exclusive.
 - `dry_run` returns `preview` (request bodies, cost estimate) and bills nothing.
   Video estimates are static and do not account for resolution or duration.
-  Flash currently reuses the static 2.5 per-task fallback, not its token price.
+  Both 2.6 variants and 2.5 Flash reuse the static 2.5 per-task fallback.
 
 ### Seed Audio
 

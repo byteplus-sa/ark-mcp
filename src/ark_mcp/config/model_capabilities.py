@@ -42,6 +42,8 @@ class ModelFamily(StrEnum):
     SEEDANCE_2_MINI = "seedance_2_mini"
     SEEDANCE_2_5 = "seedance_2_5"
     SEEDANCE_2_5_FLASH = "seedance_2_5_flash"
+    SEEDANCE_2_6 = "seedance_2_6"
+    SEEDANCE_2_6_FLASH = "seedance_2_6_flash"
     SEED_2_1_PRO = "seed_2_1_pro"
     SEED_2_1_TURBO = "seed_2_1_turbo"
     SEED_AUDIO_UNDERSTANDING = "seed_audio_understanding"
@@ -50,7 +52,7 @@ class ModelFamily(StrEnum):
 SEEDREAM_5_5_2K_MAX_PIXELS = 4_624_220
 SEEDREAM_5_5_MAX_OUTPUT_PIXELS = 8_294_400
 SEEDANCE_RATIOS: tuple[str, ...] = ("16:9", "4:3", "1:1", "3:4", "9:16", "21:9", "adaptive")
-SEEDANCE_2_5_TASK_TYPES: tuple[str, ...] = ("auto", "reference", "edit", "extend")
+SEEDANCE_OMNI_TASK_TYPES: tuple[str, ...] = ("auto", "reference", "edit", "extend")
 SEED_AUDIO_1_0_MODEL: Final = "seed-audio-1.0"
 SEED_AUDIO_1_0_MAX_VARIATIONS = 5
 SEED_AUDIO_1_5_MODEL: Final = "dola-seed-audio-1-5-261128"
@@ -164,6 +166,7 @@ class VideoCapabilities:
     supported_task_types: tuple[str, ...] = ()
     supported_output_formats: tuple[str, ...] = ()
     supported_ratios: tuple[str, ...] = SEEDANCE_RATIOS
+    availability_note: str | None = None
 
 
 @dataclass(frozen=True)
@@ -241,68 +244,64 @@ def _seedream_capabilities() -> dict[str, ImageCapabilities]:
     return capabilities
 
 
+_SEEDANCE_RESOLUTIONS: dict[SeedanceFamily, tuple[str, ...]] = {
+    SeedanceFamily.STANDARD: ("480p", "720p", "1080p", "4k"),
+    SeedanceFamily.FAST: ("480p", "720p"),
+    SeedanceFamily.MINI: ("480p", "720p"),
+    SeedanceFamily.SEEDANCE_2_5: ("480p", "720p", "1080p", "4k"),
+    SeedanceFamily.SEEDANCE_2_5_FLASH: ("480p", "720p"),
+    SeedanceFamily.SEEDANCE_2_6: ("720p", "1080p", "4k"),
+    SeedanceFamily.SEEDANCE_2_6_FLASH: ("720p", "1080p"),
+}
+_SEEDANCE_2_0_FAMILIES = {
+    SeedanceFamily.STANDARD: ModelFamily.SEEDANCE_2,
+    SeedanceFamily.FAST: ModelFamily.SEEDANCE_2_FAST,
+    SeedanceFamily.MINI: ModelFamily.SEEDANCE_2_MINI,
+}
+
+
 def _seedance_capabilities() -> dict[str, VideoCapabilities]:
     """Build the Seedance capability registry from configured model IDs."""
-    settings = get_settings()
     capabilities: dict[str, VideoCapabilities] = {}
-    for binding in settings.seedance_model_bindings:
-        is_flash = binding.family is SeedanceFamily.SEEDANCE_2_5_FLASH
-        is_2_5 = binding.family in (
-            SeedanceFamily.SEEDANCE_2_5,
-            SeedanceFamily.SEEDANCE_2_5_FLASH,
+    for binding in get_settings().seedance_model_bindings:
+        family = binding.family
+        legacy = _SEEDANCE_2_0_FAMILIES.get(family)
+        is_flash = family in (SeedanceFamily.SEEDANCE_2_5_FLASH, SeedanceFamily.SEEDANCE_2_6_FLASH)
+        draft = family is SeedanceFamily.SEEDANCE_2_5
+        # The Flash 2.6 card specifies resolutions and duration. Until its full API
+        # contract ships, use the existing Flash limits for local request validation.
+        note = None
+        if family is SeedanceFamily.SEEDANCE_2_6_FLASH:
+            note = (
+                "Preview. BytePlus lists API access as forthcoming. Use dry_run until access "
+                "is confirmed. Reference counts, audio-only input, task hints and output "
+                "formats use provisional 2.5 Flash limits."
+            )
+        images, videos, audios = (10, 5, 5) if is_flash else (30, 10, 10)
+        if legacy:
+            images, videos, audios = 9, 3, 3
+        capabilities[binding.model_id] = VideoCapabilities(
+            family=legacy or ModelFamily(family.value),
+            model_id=binding.model_id,
+            max_reference_images=images,
+            max_reference_videos=videos,
+            max_reference_audios=audios,
+            supported_resolutions=_SEEDANCE_RESOLUTIONS[family],
+            supports_seed=False,
+            supports_camera_fixed=False,
+            supports_frames=False,
+            supports_service_tier_flex=False,
+            duration_range=(4, 15) if legacy else (4, 30),
+            priority_range=(0, 9),
+            execution_expires_after_range=(3600, 259200),
+            supports_draft=draft,
+            draft_final_resolution="1080p" if draft else None,
+            draft_final_resolutions=("1080p", "4k") if draft else (),
+            supports_audio_only_input=not legacy,
+            supported_task_types=() if legacy else SEEDANCE_OMNI_TASK_TYPES,
+            supported_output_formats=() if legacy else ("mp4", "mov"),
+            availability_note=note,
         )
-        resolutions: tuple[str, ...]
-        if is_2_5:
-            family = ModelFamily.SEEDANCE_2_5_FLASH if is_flash else ModelFamily.SEEDANCE_2_5
-            resolutions = ("480p", "720p") if is_flash else ("480p", "720p", "1080p", "4k")
-        elif binding.family is SeedanceFamily.MINI:
-            family = ModelFamily.SEEDANCE_2_MINI
-            resolutions = ("480p", "720p")
-        elif binding.family is SeedanceFamily.FAST:
-            family = ModelFamily.SEEDANCE_2_FAST
-            resolutions = ("480p", "720p")
-        else:
-            family = ModelFamily.SEEDANCE_2
-            resolutions = ("480p", "720p", "1080p", "4k")
-
-        if is_2_5:
-            capabilities[binding.model_id] = VideoCapabilities(
-                family=family,
-                model_id=binding.model_id,
-                max_reference_images=10 if is_flash else 30,
-                max_reference_videos=5 if is_flash else 10,
-                max_reference_audios=5 if is_flash else 10,
-                supported_resolutions=resolutions,
-                supports_seed=False,
-                supports_camera_fixed=False,
-                supports_frames=False,
-                supports_service_tier_flex=False,
-                duration_range=(4, 30),
-                priority_range=(0, 9),
-                execution_expires_after_range=(3600, 259200),
-                supports_draft=not is_flash,
-                draft_final_resolution=None if is_flash else "1080p",
-                draft_final_resolutions=() if is_flash else ("1080p", "4k"),
-                supports_audio_only_input=True,
-                supported_task_types=SEEDANCE_2_5_TASK_TYPES,
-                supported_output_formats=("mp4", "mov"),
-            )
-        else:
-            capabilities[binding.model_id] = VideoCapabilities(
-                family=family,
-                model_id=binding.model_id,
-                max_reference_images=9,
-                max_reference_videos=3,
-                max_reference_audios=3,
-                supported_resolutions=resolutions,
-                supports_seed=False,
-                supports_camera_fixed=False,
-                supports_frames=False,
-                supports_service_tier_flex=False,
-                duration_range=(4, 15),
-                priority_range=(0, 9),
-                execution_expires_after_range=(3600, 259200),
-            )
     return capabilities
 
 

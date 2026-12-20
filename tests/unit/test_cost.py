@@ -214,8 +214,10 @@ class TestLogCostEstimate:
 class TestVideoCostByFamily:
     """Video pricing follows the registry family, not the model ID text."""
 
-    @pytest.mark.parametrize("family", ["seedance_2_5", "seedance_2_5_flash"])
-    def test_custom_2_5_endpoint_uses_static_2_5_fallback(self, family: str) -> None:
+    @pytest.mark.parametrize(
+        "family", ["seedance_2_5", "seedance_2_5_flash", "seedance_2_6", "seedance_2_6_flash"]
+    )
+    def test_custom_endpoint_uses_static_2_5_fallback(self, family: str) -> None:
         cost = estimate_cost(
             product="video", variations=1, model_id="ep-my-endpoint", video_family=family
         )
@@ -234,7 +236,9 @@ class TestVideoCostByFamily:
         )
         assert cost == COST_PER_VIDEO_TASK
 
-    @pytest.mark.parametrize("family", ["seedance_2_5", "seedance_2_5_flash"])
+    @pytest.mark.parametrize(
+        "family", ["seedance_2_5", "seedance_2_5_flash", "seedance_2_6", "seedance_2_6_flash"]
+    )
     def test_model_override_wins_over_family(
         self, monkeypatch: pytest.MonkeyPatch, family: str
     ) -> None:

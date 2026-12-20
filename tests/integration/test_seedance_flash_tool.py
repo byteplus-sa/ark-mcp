@@ -1,4 +1,4 @@
-"""Integration coverage for Seedance 2.5 Flash on the unified create tool."""
+"""Seedance 2.5 Flash and 2.6 family coverage on the unified create tool."""
 
 from __future__ import annotations
 
@@ -22,6 +22,8 @@ from ark_mcp.tools.seedance_create_task import (
 from tests.fixtures.fake_context import FakeContext
 
 MODEL = "dreamina-seedance-2-5-flash-261115"
+REGULAR_26 = "dreamina-seedance-2-6-261215"
+FLASH_26 = "dreamina-seedance-2-6-flash-261215"
 
 
 @pytest.fixture
@@ -67,7 +69,27 @@ async def test_flash_discovery_shares_the_existing_tool_and_keeps_regular_defaul
         tools = await client.list_tools()
     assert payload is not None
     models = {model["model_id"]: model for model in payload["models"]}
-    assert set(models) == {MODEL, "dreamina-seedance-2-5-260628"}
+    assert set(models) == {MODEL, "dreamina-seedance-2-5-260628", REGULAR_26, FLASH_26}
+    for model_id, family, resolutions, refs in [
+        (REGULAR_26, "seedance_2_6", ["720p", "1080p", "4k"], (30, 10, 10)),
+        (FLASH_26, "seedance_2_6_flash", ["720p", "1080p"], (10, 5, 5)),
+    ]:
+        model = models[model_id]
+        assert model["tool"] == "seedance_create_task"
+        assert model["family"] == family
+        assert model["is_default"] is False
+        limits = model["video"]
+        assert limits["resolutions"] == resolutions
+        assert limits["duration_seconds"] == [4, 30]
+        assert limits["supports_draft"] is False
+        assert limits["draft_final_resolutions"] == []
+        assert limits["draft_final_resolution"] is None
+        assert (
+            tuple(limits[f"max_reference_{kind}"] for kind in ("images", "videos", "audios"))
+            == refs
+        )
+    assert models[REGULAR_26]["video"]["availability_note"] is None
+    assert "dry_run" in models[FLASH_26]["video"]["availability_note"]
     flash = models[MODEL]
     assert (flash["family"], flash["tool"], flash["is_default"]) == (
         "seedance_2_5_flash",
@@ -186,26 +208,30 @@ async def test_flash_rejects_high_resolution_before_submission(
     assert captured_creates == []
 
 
-async def test_flash_rejects_draft_preview_before_submission(
+@pytest.mark.parametrize("model", [MODEL, REGULAR_26, FLASH_26])
+async def test_non_draft_models_reject_preview_before_submission(
+    model: str,
     flash_ctx: FakeContext,
     captured_creates: list[SeedanceCreateProviderRequest],
 ) -> None:
     with pytest.raises(ValueError, match=r"Draft mode .* is not supported"):
         await seedance_create_task(
-            SeedanceCreateTaskInput(model=MODEL, prompt="A tea ad", draft=True), flash_ctx
+            SeedanceCreateTaskInput(model=model, prompt="A tea ad", draft=True), flash_ctx
         )
     assert captured_creates == []
 
 
 @pytest.mark.parametrize("resolution", [None, "4k"])
-async def test_flash_rejects_draft_promotion_before_submission(
+@pytest.mark.parametrize("model", [MODEL, REGULAR_26, FLASH_26])
+async def test_non_draft_models_reject_promotion_before_submission(
+    model: str,
     flash_ctx: FakeContext,
     captured_creates: list[SeedanceCreateProviderRequest],
     monkeypatch: pytest.MonkeyPatch,
     resolution: Literal["4k"] | None,
 ) -> None:
     async def load(task_id: str, ctx: FakeContext) -> GenerationTaskResponse:
-        return GenerationTaskResponse(id=task_id, model=MODEL, draft=True, status="succeeded")
+        return GenerationTaskResponse(id=task_id, model=model, draft=True, status="succeeded")
 
     monkeypatch.setattr("ark_mcp.tools.seedance_create_task.load_draft_task", load)
     with pytest.raises(ValueError, match=r"Draft mode .* is not supported"):
@@ -361,3 +387,91 @@ async def test_custom_flash_endpoint_keeps_flash_limits(
             flash_ctx,
         )
     assert captured_creates == []
+
+
+@pytest.mark.parametrize("model,resolution", [(REGULAR_26, "4k"), (FLASH_26, "1080p")])
+async def test_2_6_preview_and_variations_use_the_selected_model(
+    flash_ctx: FakeContext,
+    captured_creates: list[SeedanceCreateProviderRequest],
+    model: str,
+    resolution: str,
+) -> None:
+    request = SeedanceCreateTaskInput.model_validate(
+        {
+            "model": model,
+            "resolution": resolution,
+            "duration": 30,
+            "prompt": "Continue the shot as the boat docks.",
+            "videos": ["https://cdn.example.com/boat.mp4"],
+            "omni_reference_task_type": "extend",
+            "output_format": "mov",
+            "variations": 2,
+            "dry_run": True,
+        }
+    )
+    preview = await seedance_create_task(request, flash_ctx)
+    assert isinstance(preview, SeedanceCreateTaskOutput)
+    assert preview.preview is not None
+    assert preview.preview.estimated_cost_usd == 0.70
+    assert len(preview.preview.requests) == 2
+    assert captured_creates == []
+    result = await seedance_create_task(request.model_copy(update={"dry_run": False}), flash_ctx)
+    assert isinstance(result, SeedanceCreateTaskOutput)
+    assert result.submitted == len(captured_creates) == 2
+    for body in preview.preview.requests + [
+        r.model_dump(exclude_none=True) for r in captured_creates
+    ]:
+        assert (body["model"], body["resolution"], body["duration"]) == (model, resolution, 30)
+        assert body["omni_reference_task_type"] == "extend"
+        assert body["output_format"] == "mov"
+
+
+@pytest.mark.parametrize(
+    "model,resolution", [(REGULAR_26, "480p"), (FLASH_26, "480p"), (FLASH_26, "4k")]
+)
+async def test_2_6_rejects_unsupported_resolutions_before_submission(
+    flash_ctx: FakeContext,
+    captured_creates: list[SeedanceCreateProviderRequest],
+    model: str,
+    resolution: str,
+) -> None:
+    with pytest.raises(ValueError, match="resolution"):
+        await seedance_create_task(
+            SeedanceCreateTaskInput.model_validate(
+                {"model": model, "prompt": "A boat docks", "resolution": resolution}
+            ),
+            flash_ctx,
+        )
+    assert captured_creates == []
+
+
+async def test_custom_2_6_bindings_control_discovery_and_default_routing(
+    flash_ctx: FakeContext,
+    captured_creates: list[SeedanceCreateProviderRequest],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SEEDANCE_DEFAULT_MODEL", "ep-speed")
+    monkeypatch.setenv(
+        "SEEDANCE_MODEL_BINDINGS",
+        '[{"model_id":"ep-quality","family":"seedance_2_6"},'
+        '{"model_id":"ep-speed","family":"seedance_2_6_flash"}]',
+    )
+    get_settings.cache_clear()
+    registry = refresh_capability_registry()
+    assert set(registry.list_video_models()) == {"ep-quality", "ep-speed"}
+    assert registry.resolve_video_model("ep-quality").supported_resolutions == (
+        "720p",
+        "1080p",
+        "4k",
+    )
+    assert registry.resolve_video_model(None).availability_note
+    with pytest.raises(ValueError, match="resolution"):
+        await seedance_create_task(
+            SeedanceCreateTaskInput(prompt="A boat", resolution="4k"), flash_ctx
+        )
+    result = await seedance_create_task(
+        SeedanceCreateTaskInput(prompt="A boat", resolution="720p"), flash_ctx
+    )
+    assert isinstance(result, SeedanceCreateTaskOutput)
+    assert result.family == "seedance_2_6_flash"
+    assert [request.model for request in captured_creates] == ["ep-speed"]

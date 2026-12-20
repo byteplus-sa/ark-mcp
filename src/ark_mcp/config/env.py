@@ -100,10 +100,26 @@ class SeedanceFamily(StrEnum):
     MINI = "mini"
     SEEDANCE_2_5 = "seedance_2_5"
     SEEDANCE_2_5_FLASH = "seedance_2_5_flash"
+    SEEDANCE_2_6 = "seedance_2_6"
+    SEEDANCE_2_6_FLASH = "seedance_2_6_flash"
 
 
 SEEDANCE_2_5_FLASH_MODEL_ID = "dreamina-seedance-2-5-flash-261115"
+SEEDANCE_2_6_MODEL_ID = "dreamina-seedance-2-6-261215"
+SEEDANCE_2_6_FLASH_MODEL_ID = "dreamina-seedance-2-6-flash-261215"
 SEEDANCE_DRAFT_MAX_AGE_DAYS = 14
+
+# Empty bindings include these choices alongside the configured default.
+_SEEDANCE_ADDITIONAL_MODELS = {
+    SEEDANCE_2_5_FLASH_MODEL_ID: SeedanceFamily.SEEDANCE_2_5_FLASH,
+    SEEDANCE_2_6_MODEL_ID: SeedanceFamily.SEEDANCE_2_6,
+    SEEDANCE_2_6_FLASH_MODEL_ID: SeedanceFamily.SEEDANCE_2_6_FLASH,
+}
+_SEEDANCE_BUILTINS = {
+    "dreamina-seedance-2-0-260128": SeedanceFamily.STANDARD,
+    "dreamina-seedance-2-5-260628": SeedanceFamily.SEEDANCE_2_5,
+    **_SEEDANCE_ADDITIONAL_MODELS,
+}
 
 
 class SeedUnderstandingFamily(StrEnum):
@@ -354,8 +370,8 @@ class Settings(BaseSettings):
         default="",
         validation_alias="SEEDANCE_MODEL_FAMILY",
         description=(
-            "Explicit family: 'standard', 'fast', 'mini', 'seedance_2_5', or "
-            "'seedance_2_5_flash'. Empty = infer."
+            "Explicit family: 'standard', 'fast', 'mini', 'seedance_2_5', "
+            "'seedance_2_5_flash', 'seedance_2_6', or 'seedance_2_6_flash'. Empty = infer."
         ),
     )
     seedream_model_bindings: list[ImageModelBinding] = Field(
@@ -786,13 +802,8 @@ class Settings(BaseSettings):
         if not self.seedance_model_bindings:
             family = self.seedance_model_family.strip().lower()
             if not family:
-                if self.seedance_default_model == "dreamina-seedance-2-0-260128":
-                    family = SeedanceFamily.STANDARD
-                elif self.seedance_default_model == "dreamina-seedance-2-5-260628":
-                    family = SeedanceFamily.SEEDANCE_2_5
-                elif self.seedance_default_model == SEEDANCE_2_5_FLASH_MODEL_ID:
-                    family = SeedanceFamily.SEEDANCE_2_5_FLASH
-                else:
+                family = _SEEDANCE_BUILTINS.get(self.seedance_default_model, "")
+                if not family:
                     raise ValueError(
                         "A custom SEEDANCE_DEFAULT_MODEL requires "
                         "SEEDANCE_MODEL_FAMILY or SEEDANCE_MODEL_BINDINGS."
@@ -803,13 +814,11 @@ class Settings(BaseSettings):
                     family=_configured_family(SeedanceFamily, family, "SEEDANCE_MODEL_FAMILY"),
                 )
             ]
-            if self.seedance_default_model != SEEDANCE_2_5_FLASH_MODEL_ID:
-                self.seedance_model_bindings.append(
-                    VideoModelBinding(
-                        model_id=SEEDANCE_2_5_FLASH_MODEL_ID,
-                        family=SeedanceFamily.SEEDANCE_2_5_FLASH,
-                    )
-                )
+            self.seedance_model_bindings.extend(
+                VideoModelBinding(model_id=model_id, family=extra_family)
+                for model_id, extra_family in _SEEDANCE_ADDITIONAL_MODELS.items()
+                if model_id != self.seedance_default_model
+            )
 
         if not self.seed_understanding_model_bindings:
             family = self.seed_understanding_model_family.strip().lower()

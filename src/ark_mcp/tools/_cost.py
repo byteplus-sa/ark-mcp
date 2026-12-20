@@ -39,12 +39,12 @@ def _video_cost_for_model(model_id: str | None, family: str | None = None) -> fl
     """Return the cost-per-task for a video model, keyed on its registry family.
 
     A model-specific override wins. Pricing follows the family so that a
-    custom endpoint bound to Seedance 2.5 or Flash uses the static 2.5 fallback,
-    not a token-based provider quote.
+    custom endpoint bound to Seedance 2.5 or 2.6 (including Flash) uses the
+    same static fallback as its built-in model.
     """
     if model_id and model_id in _VIDEO_COST_OVERRIDES:
         return _VIDEO_COST_OVERRIDES[model_id]
-    if family in ("seedance_2_5", "seedance_2_5_flash"):
+    if family in ("seedance_2_5", "seedance_2_5_flash", "seedance_2_6", "seedance_2_6_flash"):
         return COST_PER_VIDEO_TASK_2_5
     return COST_PER_VIDEO_TASK
 
