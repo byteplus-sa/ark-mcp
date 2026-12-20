@@ -147,7 +147,8 @@ needs no scope.
   kind-specific limits object:
   - `video`: resolutions, `duration_seconds` (inclusive; `-1` auto is always
     accepted), ratios, reference-count maxima, Draft support and final
-    resolution, audio-only input, `task_types`, `output_formats`.
+    resolution, audio-only input, `task_types`, `output_formats` and a nullable
+    `availability_note` for provider availability caveats.
   - `image`: reference maximum, output formats, batch support, sizes,
     transparent-background support.
   - `audio`: Seed Audio generation models use `audio` for supported
@@ -169,8 +170,9 @@ needs no scope.
   waits for a catalog request. The background refresher requires AK/SK and
   `BYTEPLUS_MODELARK_PRICING_REFRESH_SECONDS` greater than zero.
 
-Models are listed only when their service is enabled. Regular Seedance 2.5
-and Flash share the ModelArk service; discovery does not verify account entitlement.
+Models are listed only when their service is enabled. All Seedance models
+share the ModelArk service. Discovery does not verify account entitlement.
+Check `video.availability_note` before using the 2.6 Flash preview.
 `moderation` reports its flag + AK/SK gate, not model coverage, whitelist
 activation or shared-key permission. See [moderation.md](moderation.md).
 
@@ -769,11 +771,11 @@ Drop `dry_run` (and add `output_path` ending in `/` on stdio) to generate.
 
 ## seedance_create_task
 
-**One tool for every Seedance model**: 2.0 (and its Fast and Mini variants),
-2.5, and 2.5 Flash. Pick the model with `model`; set
-`variations` to create several tasks in parallel; set `dry_run` to preview the
-request and its cost without billing. Registered when
-`BYTEPLUS_MODELARK_API_KEY` is set and uses the `seedance:create` scope in `api_key` mode.
+**One tool serves Seedance 2.0, 2.5 and 2.6, including their variants.**
+Pick the model with `model`. Set `variations` to create several tasks in
+parallel or `dry_run` to preview the request and its cost without billing.
+The tool requires `BYTEPLUS_MODELARK_API_KEY` and uses the `seedance:create`
+scope in `api_key` mode.
 
 **Execution:** Required background job. Submit it through `ark_job_submit` (or
 native task augmentation); a dry run finishes on the first `ark_job_get`. Poll
@@ -791,9 +793,11 @@ resubmit the create tool to poll**: each call starts new billed tasks.
 - **4K on regular 2.5.** Set `resolution="4k"` on
   `dreamina-seedance-2-5-260628` or a configured 2.5 endpoint for ordinary
   generation or a Draft final.
-- **Flash** uses `dreamina-seedance-2-5-flash-261115` with family
-  `seedance_2_5_flash`: 480p/720p and no Draft mode. It is added automatically
-  when bindings are empty; explicit binding lists must include it themselves.
+- **Regular 2.6** uses `dreamina-seedance-2-6-261215` for 720p, 1080p and 4K.
+- **Flash** uses `dreamina-seedance-2-5-flash-261115` for 2.5 or
+  `dreamina-seedance-2-6-flash-261215` for the 2.6 preview. Empty bindings
+  add both Flash models and regular 2.6 alongside the selected default.
+  [Explicit lists](configuration.md#seedance-26-and-26-flash) must include each desired ID.
 - **The input schema advertises the widest limits; the model's own limits are
   checked at runtime.** Every violation (resolution, ratio, duration, reference
   counts, priority and expiry ranges, Draft, audio-only input, task type,
@@ -809,10 +813,16 @@ server has configured):
 | Seedance 2.0 Fast, 2.0 Mini | 480p, 720p | 4-15 | 9 / 3 / 3 | No | No | No | No |
 | Seedance 2.5 | 480p, 720p, 1080p, 4k | 4-30 | 30 / 10 / 10 | Yes (1080p default, 4k optional) | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
 | Seedance 2.5 Flash | 480p, 720p | 4-30 | 10 / 5 / 5 | No | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
+| Seedance 2.6 | 720p, 1080p, 4k | 4-30 | 30 / 10 / 10 | No | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
+| Seedance 2.6 Flash (preview) | 720p, 1080p | 4-30 | 10 / 5 / 5 | No | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
 
-Static video cost estimates are not provider quotes and do not account for
-resolution or duration, including 4K. Flash reuses the static 2.5 per-task
-fallback; it is not a quote derived from the provider's token prices.
+**2.6 Flash preview** reflects local validation. Reference counts, audio-only
+input, task hints and format choices use 2.5 Flash limits pending API
+confirmation. Use `dry_run=true` until you confirm provider access.
+Check [model availability](models.md#video-capabilities-videocapabilities).
+
+Both 2.6 models and 2.5 Flash use the static 2.5 per-task estimate. Actual
+charges depend on token usage and can vary with resolution and duration.
 
 ### Input
 
@@ -821,20 +831,20 @@ fallback; it is not a quote derived from the provider's token prices.
 | `prompt` | string | No | Text prompt (1-32,000 chars). Optional when media or `variation_prompts` are given |
 | `images` | list[SeedanceImageInput] | No | Up to 30 (per-model maximum at runtime); roles `first_frame`, `last_frame`, `reference_image`. Each entry may be a plain URL string, `asset://<asset_id>`, or `{"url": ...}` (coerced to `role=reference_image`) |
 | `videos` | list[SeedanceVideoInput] | No | Up to 10 reference videos (per-model maximum at runtime); URL string, `asset://<asset_id>`, or `{"url": ...}` |
-| `audios` | list[SeedanceAudioInput] | No | Up to 10 reference audio clips (per-model maximum at runtime). Seedance 2.5 models accept audio as the only media input; 2.0 models need an image or video as well |
+| `audios` | list[SeedanceAudioInput] | No | Up to 10 reference audio clips (per-model maximum at runtime). Seedance 2.5 and 2.6 models accept audio as the only media input. Seedance 2.0 models need an image or video as well |
 | `model` | string | No | Exact configured model ID from `ark_list_models(kind='video')`; omit for the default. With `draft_task_id`, omit it to reuse the Draft task's model |
 | `resolution` | `"480p"` \| `"720p"` \| `"1080p"` \| `"4k"` | No | Output resolution checked per model. `draft=true` uses `480p`. `draft_task_id` accepts `1080p` (default) or `4k` |
-| `ratio` | `"16:9"` \| `"4:3"` \| `"1:1"` \| `"3:4"` \| `"9:16"` \| `"21:9"` \| `"adaptive"` | No | Aspect ratio; `adaptive` is the provider default. Edit, extend, first-frame, and first/last-frame requests on Seedance 2.5 require it omitted or `adaptive` |
-| `duration` | integer | No | `-1` for auto, or 4 up to the model's maximum (15 for 2.0, 30 for 2.5). `edit` requires `-1` or omitted |
-| `omni_reference_task_type` | `"auto"` \| `"reference"` \| `"edit"` \| `"extend"` | No | Seedance 2.5 models only. `edit`/`extend` need at least one reference video and `ratio` omitted or `adaptive`; `edit` also needs `duration` omitted or `-1` |
-| `output_format` | `"mp4"` \| `"mov"` | No | Seedance 2.5 models only. `mov` uses H.264, YUV 4:4:4, and PCM audio for post-production; some players cannot play it |
+| `ratio` | `"16:9"` \| `"4:3"` \| `"1:1"` \| `"3:4"` \| `"9:16"` \| `"21:9"` \| `"adaptive"` | No | The default aspect ratio is `adaptive`. Edit, extend, first-frame, and first/last-frame requests on Seedance 2.5 and 2.6 require it omitted or `adaptive` |
+| `duration` | integer | No | `-1` for auto, or 4 up to the model's maximum (15 for 2.0, 30 for 2.5 and 2.6). `edit` requires `-1` or omitted |
+| `omni_reference_task_type` | `"auto"` \| `"reference"` \| `"edit"` \| `"extend"` | No | Seedance 2.5 and 2.6 models only. `edit`/`extend` need at least one reference video and `ratio` omitted or `adaptive`. `edit` also needs `duration` omitted or `-1` |
+| `output_format` | `"mp4"` \| `"mov"` | No | Seedance 2.5 and 2.6 models only. `mov` uses H.264, YUV 4:4:4, and PCM audio for post-production. Some players cannot play it |
 | `generate_audio` | boolean | No | Generate an audio track |
 | `watermark` | boolean | No | AIGC watermark (default: false) |
 | `return_last_frame` | boolean | No | Return the last frame as a separate image output |
 | `execution_expires_after` | integer | No | Seconds before an unfinished task expires (3600-259200) |
 | `priority` | integer | No | Priority (0-9) |
 | `safety_identifier` | string | No | Safety identifier (max 64 chars) |
-| `draft` | boolean | No | Draft mode step 1 (regular Seedance 2.5 only, not Flash): a 480p preview. Mutually exclusive with `draft_task_id`. See [Draft mode](#draft-mode) |
+| `draft` | boolean | No | Draft mode step 1 (regular Seedance 2.5 only) creates a 480p preview. Mutually exclusive with `draft_task_id`. See [Draft mode](#draft-mode) |
 | `draft_task_id` | string | No | Draft mode step 2: render a succeeded Draft task as the final video. Requires `variations=1` |
 | `variations` | integer | No | Tasks to create in parallel (1-5, default 1). **Each variation is a separate billed task**; partial failures are reported per variation |
 | `variation_prompts` | list[string] | No | One prompt per variation (each 1-32,000 chars), overriding `prompt`; must have exactly `variations` entries |
@@ -865,8 +875,7 @@ certain parameters are auto-derived from the input media:
 ### Draft mode
 
 Draft mode is a two-step flow for checking a video cheaply before paying for
-the final render. Regular Seedance 2.5 supports it; Flash and Seedance 2.0 models
-do not.
+the final render. **Only regular Seedance 2.5 supports Draft mode.**
 
 1. Call `seedance_create_task` with `draft: true` and the usual prompt and
    media. The tool sends `draft=true` at `480p`, the only Draft resolution. The
@@ -924,7 +933,25 @@ Single Seedance 2.5 task (default model):
 }
 ```
 
-Flash multimodal reference generation (the `arguments.input` of
+To preview a 2.6 Flash request, pass this input through `ark_job_submit`.
+For regular 2.6, change `model` to `dreamina-seedance-2-6-261215`.
+
+```json
+{
+  "tool_name": "seedance_create_task",
+  "arguments": {
+    "input": {
+      "model": "dreamina-seedance-2-6-flash-261215",
+      "prompt": "A paper boat drifts down a rain-soaked street at dusk",
+      "resolution": "1080p",
+      "duration": 8,
+      "dry_run": true
+    }
+  }
+}
+```
+
+Seedance 2.5 Flash multimodal reference generation (the `arguments.input` of
 `ark_job_submit`, with `tool_name="seedance_create_task"`):
 
 ```json
@@ -986,10 +1013,9 @@ Draft step 2 (render the final video from a succeeded Draft):
 
 ## gen_task_get
 
-Check the status and outputs of video tasks for configured Seedance models,
-including 2.0, regular 2.5, and 2.5 Flash. Pass every task ID you are waiting on in
-one call. Requires `BYTEPLUS_MODELARK_API_KEY` and the `gen:read` scope in
-`api_key` mode.
+Check the status and outputs of video tasks for any configured Seedance
+model. Pass every task ID you are waiting on in one call. The tool requires
+`BYTEPLUS_MODELARK_API_KEY` and the `gen:read` scope in `api_key` mode.
 
 The server makes one provider list call per page of 20 task IDs, up to three
 pages. It fetches full details for omitted tasks, entries without a model ID,

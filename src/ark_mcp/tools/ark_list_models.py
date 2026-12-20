@@ -49,6 +49,10 @@ class ArkListModelsInput(BaseModel):
 class VideoModelLimits(BaseModel):
     """Per-model limits for a Seedance video model."""
 
+    availability_note: str | None = Field(
+        None,
+        description="Provider rollout caveat or provisional limits. Null does not confirm account access.",
+    )
     resolutions: list[str] = Field(..., description="Accepted resolution values.")
     duration_seconds: tuple[int, int] = Field(
         ...,
@@ -221,6 +225,7 @@ async def ark_list_models(input: ArkListModelsInput, ctx: Context) -> ArkListMod
 
     Call before generation or understanding tools: their `model` argument accepts only the
     exact `model_id` values listed, and the server validates requests against these limits.
+    Check video.availability_note before submitting a preview model.
     `services` shows which optional services are enabled and the setting that enables a
     disabled one.
     """
@@ -316,6 +321,7 @@ def _video_info(caps: VideoCapabilities, settings: Settings) -> ModelInfo:
         is_default=caps.model_id == settings.seedance_default_model,
         tool=VIDEO_TOOL,
         video=VideoModelLimits(
+            availability_note=caps.availability_note,
             resolutions=list(caps.supported_resolutions),
             duration_seconds=caps.duration_range,
             ratios=list(caps.supported_ratios),

@@ -26,11 +26,14 @@ editing, and transparent PNG generation without an already-transparent input.
 Explicit operator defaults remain unchanged. Layer decomposition and native OCR
 are not supported by the MCP integration.
 
-Regular Seedance 2.5 is the default and supports `resolution="4k"` on the
-same model, with no separate model or feature gate. Flash uses the same create
-tool at 480p/720p without Draft. Empty bindings add Flash alongside the selected
-default; explicit lists remain authoritative. Discovery does not prove account
-entitlement. The models enabled on the ComfyUI node pack are not automatically
+**Regular Seedance 2.5 remains the default** and is the only model with
+Draft mode. Both regular 2.5 and 2.6 support 4K. With empty bindings, the
+server adds 2.5 Flash (480p/720p), 2.6 (720p/1080p/4K) and 2.6 Flash
+(720p/1080p) alongside the selected default. Explicit lists remain
+authoritative. **2.6 Flash is a preview.** Use `dry_run=true` until you
+confirm API access. See [model configuration](configuration.md#seedance-26-and-26-flash).
+
+The models enabled on the ComfyUI node pack are not automatically
 available in Ark MCP.
 
 <span id="audio-and-understanding"></span>

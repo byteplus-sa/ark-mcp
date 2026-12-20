@@ -33,9 +33,14 @@ separate tools. The flow is discovery → create → poll:
   tool, `seedream_generate_image` (generate, edit with point/bbox,
   transparent background, variations, dry run).
 - **Seedance** — asynchronous video generation through ModelArk with one
-  create tool, `seedance_create_task`. Supports two model generations: 2.0
-  (legacy, 15s, 4K) and 2.5 (default, 30s, 4K, structured editing, native
-  extension). Seedance 2.5 uses `dreamina-seedance-2-5-260628` for all supported
+  create tool, `seedance_create_task`. Supports 2.0 (legacy, 15s), 2.5
+  (default) and 2.6. Both newer generations support up to 30s, structured
+  editing and native extension. Regular 2.6 (`dreamina-seedance-2-6-261215`,
+  family `seedance_2_6`) supports 720p/1080p/4K. 2.6 Flash
+  (`dreamina-seedance-2-6-flash-261215`, family `seedance_2_6_flash`) is a
+  720p/1080p preview. Check `video.availability_note` for provisional limits
+  and use `dry_run` until provider access is confirmed. Neither supports Draft.
+  Seedance 2.5 uses `dreamina-seedance-2-5-260628` for all supported
   resolutions, including `resolution="4k"`; no separate model or feature gate.
   Seedance 2.5 Flash (`dreamina-seedance-2-5-flash-261115`, family
   `seedance_2_5_flash`) uses the same tool, supports 480p/720p and 4-30s with
@@ -45,7 +50,7 @@ separate tools. The flow is discovery → create → poll:
   14-day window for creation at or after
   2026-10-28 10:00 UTC+8; earlier Drafts retain seven days. Authenticated HTTP
   with regular 2.5 enabled requires `STATE_PRUNE_MAX_AGE_DAYS >= 14`. Empty bindings
-  add Flash alongside the selected default; explicit binding lists remain
+  add 2.5 Flash, 2.6 and 2.6 Flash alongside the selected default. Explicit lists remain
   authoritative. Regular 2.5 remains the default.
 - **Generation tasks** — `gen_task_get`, `gen_task_list` and
   `gen_task_cancel_or_delete` poll, list and cancel Seedance tasks

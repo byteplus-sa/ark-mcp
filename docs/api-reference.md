@@ -21,7 +21,7 @@ determine the visible inventory.
 | 1 | `ark_list_models` | Discovery | Read-only | No extra tool scope |
 | 2 | `seed_audio_generate` | Seed Audio | Required background task | Seed Speech for 1.0 or ModelArk for 1.5 |
 | 3 | `seedream_generate_image` | Seedream | Required background task | ModelArk |
-| 4 | `seedance_create_task` | Seedance (every configured model; 2.5 supports 4K) | Required background submission | ModelArk |
+| 4 | `seedance_create_task` | Seedance (every configured model) | Required background submission | ModelArk |
 | 5 | `seed_understand` | Seed 2.1 (optional) | Required background task | ModelArk |
 | 6 | `seed_audio_understand` | Seed audio understanding (optional) | Required background task | ModelArk |
 | 7 | `speech_to_text` | Seed Speech ASR (optional) | Required background task | Seed Speech |
@@ -63,8 +63,8 @@ It shares the Seed Speech key and `BYTEPLUS_SEED_AUDIO_BASE_URL` with Seed Audio
 `seedance_create_task` serves every configured
 Seedance model (pick one from `ark_list_models(kind='video')`), is registered
 whenever `BYTEPLUS_MODELARK_API_KEY` is set, and requires `seedance:create` in
-`api_key` mode. Seedance 2.5 supports 4K through `resolution="4k"` on the same model;
-no additional tool, model, or feature flag is needed.
+`api_key` mode. Regular Seedance 2.5 and 2.6 support 4K through `resolution="4k"`
+on the selected model without an extra feature flag.
 
 The three `gen_task_*` tools poll, list, and cancel or delete tasks for configured
 Seedance models. They are registered whenever ModelArk is configured and
@@ -329,7 +329,9 @@ no provider calls**.
 `is_default` (used when `model` is omitted), `tool` (the tool that accepts the
 model), and one limits object. `video` includes resolutions,
 `duration_seconds` range, ratios, reference counts, Draft support, task types,
-and output formats. `image` includes reference count, output formats, batch
+output formats and a nullable `availability_note`. Check this note for the
+Seedance 2.6 Flash preview, including custom endpoints.
+`image` includes reference count, output formats, batch
 support, sizes, and transparent background. For `kind="audio"`, `audio` lists
 the operations, output formats, reference counts, and maximum variations for
 Seed Audio. `tts` lists `max_text_characters`, `max_ssml_characters`,
@@ -726,9 +728,9 @@ The `estimated_cost_usd` value above is illustrative only.
 
 ## 4. seedance_create_task
 
-**One create tool for every configured Seedance model** (2.0, 2.0 Fast, 2.0
-Mini, 2.5, and 2.5 Flash): single tasks, up to five parallel variations,
-Draft mode, and dry runs. Registered whenever `BYTEPLUS_MODELARK_API_KEY` is
+**One create tool serves Seedance 2.0, 2.5 and 2.6, including their variants.**
+It supports single tasks, up to five parallel variations, dry runs and
+Draft mode on regular 2.5. Registered whenever `BYTEPLUS_MODELARK_API_KEY` is
 set; requires `seedance:create` in `api_key` mode. **Required background
 submission**: run it through `ark_job_submit` (or native task augmentation).
 Poll the returned task IDs with [`gen_task_get`](#8-gen_task_get).
@@ -742,10 +744,15 @@ every video model listed there names `seedance_create_task` as its tool. Omit
 this same model or a configured 2.5 endpoint for ordinary generation or a
 Draft final.
 
-Flash uses `dreamina-seedance-2-5-flash-261115` with `seedance_2_5_flash`
-through this same tool. It is included when bindings are empty; explicit
-binding lists must add it themselves. Regular 2.5 remains the default.
-Discovery reports configured support, not account activation.
+With empty bindings, the server also includes 2.5 Flash
+(`dreamina-seedance-2-5-flash-261115`), 2.6 (`dreamina-seedance-2-6-261215`)
+and 2.6 Flash (`dreamina-seedance-2-6-flash-261215`). Explicit binding
+lists must include the desired IDs. Discovery does not verify account access.
+
+**2.6 Flash is a preview.** The server checks reference counts, audio-only
+input, task hints and format choices against 2.5 Flash limits. These options
+are unverified for the 2.6 Flash API. Use `dry_run=true` until you confirm
+[API access](models.md#video-capabilities-videocapabilities).
 
 Family limits as shipped (**`ark_list_models(kind='video')` is authoritative**
 for the models configured on a given server):
@@ -757,6 +764,8 @@ for the models configured on a given server):
 | `seedance_2_mini` | 480p, 720p | 4-15 | 9 / 3 / 3 | No | No | — | — |
 | `seedance_2_5` | 480p, 720p, 1080p, 4k | 4-30 | 30 / 10 / 10 | Yes (1080p default, 4k optional) | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
 | `seedance_2_5_flash` | 480p, 720p | 4-30 | 10 / 5 / 5 | No | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
+| `seedance_2_6` | 720p, 1080p, 4k | 4-30 | 30 / 10 / 10 | No | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
+| `seedance_2_6_flash` (preview) | 720p, 1080p | 4-30 | 10 / 5 / 5 | No | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
 
 ### Input
 
@@ -765,20 +774,20 @@ for the models configured on a given server):
 | `prompt` | string | No* | — | 1-32,000 chars. Optional when media or `variation_prompts` are given |
 | `images` | list[SeedanceImageInput] | No | — | Schema max 30; per-model max checked at runtime. Roles `first_frame`, `last_frame`, `reference_image` |
 | `videos` | list[SeedanceVideoInput] | No | — | Schema max 10; per-model max checked at runtime |
-| `audios` | list[SeedanceAudioInput] | No | — | Schema max 10; per-model max checked at runtime. 2.5 models accept audio-only input; 2.0 models need an image or video too |
+| `audios` | list[SeedanceAudioInput] | No | — | Up to 10 clips, subject to per-model limits. Seedance 2.5 and 2.6 models accept audio-only input. Seedance 2.0 models need an image or video too |
 | `model` | string | No | `SEEDANCE_DEFAULT_MODEL` | Exact configured ID from `ark_list_models(kind='video')`. With `draft_task_id`, omit to reuse the Draft task's model |
 | `resolution` | `"480p"` \| `"720p"` \| `"1080p"` \| `"4k"` | No | See description | Per-model set checked at runtime. `draft=true` uses `480p`. `draft_task_id` accepts `1080p` (default) or `4k` |
-| `ratio` | string | No | — | `16:9`, `4:3`, `1:1`, `3:4`, `9:16`, `21:9`, or `adaptive` (provider default). Edit, extend, first-frame, and first/last-frame requests on 2.5 require it omitted or `adaptive` |
-| `duration` | integer | No | — | -1 (auto) or 4 up to the model max (15 for 2.0, 30 for 2.5). `edit` requires -1 or omitted |
-| `omni_reference_task_type` | `"auto"` \| `"reference"` \| `"edit"` \| `"extend"` | No | — | 2.5 models only. `edit`/`extend` need at least one reference video |
-| `output_format` | `"mp4"` \| `"mov"` | No | — | 2.5 models only. `mov` is H.264, YUV 4:4:4, PCM audio for post-production; some players cannot play it |
+| `ratio` | string | No | — | `16:9`, `4:3`, `1:1`, `3:4`, `9:16`, `21:9`, or `adaptive` (provider default). Edit, extend, first-frame, and first/last-frame requests on 2.5 and 2.6 require it omitted or `adaptive` |
+| `duration` | integer | No | — | -1 (auto) or 4 up to the model max (15 for 2.0, 30 for 2.5 and 2.6). `edit` requires -1 or omitted |
+| `omni_reference_task_type` | `"auto"` \| `"reference"` \| `"edit"` \| `"extend"` | No | — | 2.5 and 2.6 models only. `edit`/`extend` need at least one reference video |
+| `output_format` | `"mp4"` \| `"mov"` | No | — | 2.5 and 2.6 models only. `mov` is H.264, YUV 4:4:4, PCM audio for post-production. Some players cannot play it |
 | `generate_audio` | boolean | No | — | Generate an audio track |
 | `watermark` | boolean | No | `false` | AIGC watermark |
 | `return_last_frame` | boolean | No | — | Return the last frame as a separate image output |
 | `execution_expires_after` | integer | No | — | 3600-259200 seconds |
 | `priority` | integer | No | — | 0-9; model range checked at runtime |
 | `safety_identifier` | string | No | — | Max 64 chars |
-| `draft` | boolean | No | — | Draft step 1 (regular 2.5 only, not Flash): 480p preview billed as a normal 480p video. Mutually exclusive with `draft_task_id` |
+| `draft` | boolean | No | — | Draft step 1 (regular 2.5 only) creates a 480p preview billed as a normal 480p video. Mutually exclusive with `draft_task_id` |
 | `draft_task_id` | string | No | — | Draft step 2: render a succeeded Draft task as the final video. See [Draft Mode](#draft-mode) |
 | `variations` | integer | No | `1` | 1-5. Each variation is a **separate billed task** |
 | `variation_prompts` | list[string] | No | — | Exactly `variations` entries, each 1-32,000 chars; overrides `prompt` |
@@ -822,7 +831,7 @@ overridden:
 
 ### Draft Mode
 
-**Two steps, regular Seedance 2.5 only; Flash rejects both Draft fields:**
+**Only regular Seedance 2.5 supports the two Draft steps.**
 
 1. **Preview.** Call with `draft: true`. `resolution` must be omitted (becomes
    `480p`) or `480p`. Works with `variations` to compare several previews.
@@ -853,9 +862,8 @@ overridden:
 - **Dry run:** `dry_run: true` runs all validation and returns `preview`
   instead of submitting. Through `ark_job_submit`, a dry run finishes on the
   first `ark_job_get`.
-- **Cost preview:** static video estimates do not account for resolution or
-  duration, including 4K; they are not provider quotes. Flash currently reuses
-  the static 2.5 per-task fallback, not its token-based provider price.
+- **Cost previews** use the static 2.5 per-task estimate for both 2.5 and
+  2.6, including Flash. Actual token charges vary with resolution and duration.
 
 ### SeedanceImageInput
 
@@ -2248,7 +2256,7 @@ distributed. Lookup pricing is unspecified.
 Records must be within fourteen days and created after whitelist activation.
 Reviewed coverage includes blocked image/video/audio records for supported
 Seedance 2.0 variants, regular 2.5 and material assets, not text or 2.5
-request-ID queries. Flash and Seedream coverage is not established.
+request-ID queries. Coverage for 2.5 Flash, 2.6, 2.6 Flash and Seedream is unverified.
 `NotFound.Id` remains an error, never proof of safety. Live success remains
 unverified. See [moderation.md](moderation.md) and the
 [contract](../specs/SPEC_MODELARK_MODERATION_CONTRACT.md).

@@ -52,24 +52,26 @@ The server maps each configured model ID to a **family**; the family decides the
 | `SEEDREAM_DEFAULT_MODEL`, `SEEDANCE_DEFAULT_MODEL`, `SEED_UNDERSTANDING_DEFAULT_MODEL` | Model used when `model` is omitted |
 | `SEEDREAM_PROMPT_OPTIMIZATION_MODE` | `standard` (default) or `fast`; applies only to Seedream 5.0 Pro when the caller omits `prompt_optimization` |
 
-Family values: Seedream `seedream_5_5` / `pro` / `lite` / `4x`; Seedance `standard` (2.0) / `fast` / `mini` / `seedance_2_5` / `seedance_2_5_flash`; understanding `pro` / `turbo`.
+Family values: Seedream `seedream_5_5` / `pro` / `lite` / `4x`; Seedance `standard` (2.0) / `fast` / `mini` / `seedance_2_5` / `seedance_2_5_flash` / `seedance_2_6` / `seedance_2_6_flash`; understanding `pro` / `turbo`.
 
 ### Built-in model IDs (no binding needed)
 
-| Product | Default model ID | Family |
+| Product | Built-in model ID | Family |
 |---|---|---|
 | Seedream 5.5 (default) | `dola-seedream-5-5-261028` | `seedream_5_5` |
 | Seedream 5.0 Pro (opt-in) | `dola-seedream-5-0-pro-260628` | Pro |
 | Seedance | `dreamina-seedance-2-5-260628` | 2.5 |
-| Seedance Flash | `dreamina-seedance-2-5-flash-261115` | 2.5 Flash |
+| Seedance 2.5 Flash | `dreamina-seedance-2-5-flash-261115` | `seedance_2_5_flash` |
+| Seedance 2.6 | `dreamina-seedance-2-6-261215` | `seedance_2_6` |
+| Seedance 2.6 Flash (preview) | `dreamina-seedance-2-6-flash-261215` | `seedance_2_6_flash` |
 | Seedance 2.0 (opt-in) | `dreamina-seedance-2-0-260128` | Standard |
 | Understanding | `dola-seed-2-1-turbo-260628` | Turbo |
 | Understanding (opt-in) | `dola-seed-evolving` | Pro |
 
 Seedream Lite, Seedream 4.x, Seedance 2.0 Fast, and Seedance 2.0 Mini have no built-in ID; bind the account's authorized ID to the family.
 
-When Seedance bindings are empty, Flash is added alongside the selected default,
-unless it is already the default. Regular 2.5 remains the default when omitted.
+Empty Seedance bindings include the selected default, 2.5 Flash, 2.6 and 2.6
+Flash, each once. Regular 2.5 remains the default when omitted.
 Explicit non-empty binding lists are never augmented. Listing Flash is not a
 provider activation or account-entitlement check.
 
@@ -87,7 +89,7 @@ or an endpoint bound to `seedance_2_5`. No separate model, binding, or feature
 flag is needed. Old separate-model configuration must be removed explicitly;
 the server provides no compatibility aliases.
 ModelArk documents 4K for ordinary generation and Draft finals. See the
-[Seedance 2.5 tutorial](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/seedance-2-5).
+[Seedance 2.5 tutorial](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/seedance-2-5-and-2-6).
 
 ## Seedance (`kind: video`)
 
@@ -98,6 +100,14 @@ ModelArk documents 4K for ordinary generation and Draft finals. See the
 | 2.0 Mini | 480p, 720p | 4-15 s | 9 / 3 / 3 | No | No | none | none |
 | 2.5 (default) | 480p, 720p, 1080p, 4k | 4-30 s | 30 / 10 / 10 | Yes (1080p default, 4k optional) | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
 | 2.5 Flash | 480p, 720p | 4-30 s | 10 / 5 / 5 | No | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
+| 2.6 | 720p, 1080p, 4k | 4–30 s | 30 / 10 / 10 | No | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
+| 2.6 Flash (preview) | 720p, 1080p | 4–30 s | 10 / 5 / 5 | No | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
+
+**2.6 Flash is provisional.** The [model page](https://ai.byteplus.com/ark/region:ap-southeast-1/model/detail?name=dreamina-seedance-2-6-flash)
+specifies resolution, duration and no Draft. The [create API](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/create-video-generation-task-api)
+lists Flash access as forthcoming. Reference counts, audio-only input, task hints
+and output formats use 2.5 Flash limits for local validation. Check
+`video.availability_note` and use `dry_run` until provider access is confirmed.
 
 - **Ratios** for every family: `16:9`, `4:3`, `1:1`, `3:4`, `9:16`, `21:9`, `adaptive`.
 - **Duration `-1` (auto)** is accepted by every family in addition to the range.
@@ -105,7 +115,9 @@ ModelArk documents 4K for ordinary generation and Draft finals. See the
 - **An empty `task_types` or `output_formats` list means the field is unsupported** on that model; setting it is rejected.
 - **Audio-only input** means audio references may be the only media input; on 2.0 families an audio reference needs an image or video alongside it.
 
-**Choosing a model.** Use regular 2.5 for 4K or Draft mode. Flash shares the 2.5 reference/edit/extend features up to 30 s at 480p/720p but rejects Draft requests. Use 2.0 when its legacy behavior is needed, or Fast/Mini for speed and lower cost. Static video estimates do not account for resolution or duration; Flash reuses the static 2.5 per-task fallback, not its token-based provider price.
+**Choosing a model.** Regular 2.5 and 2.6 support 4K. Use regular 2.5 for Draft.
+Video estimates use a static per-task fallback for both generations, including
+Flash, regardless of resolution or duration.
 
 **Draft mode on regular 2.5.** Use `draft: true` for a 480p preview, with resolution omitted or set to `480p`. Once a Draft succeeds, pass its `draft_task_id` with `resolution="4k"` for a 4K final. Omitted resolution defaults to 1080p. Discovery reports the accepted values in `video.draft_final_resolutions` and the default in `video.draft_final_resolution`. The caller must own the Draft, and the ID expires 14 days after creation (7 days if created before 2026-10-28 10:00 UTC+8). See the [Draft request fields](tool-reference.md#draft-mode-regular-25-only) and [polling guidance](polling-and-artifacts.md).
 

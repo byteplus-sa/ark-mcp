@@ -142,9 +142,11 @@ Gotchas that follow from the gates:
   do not broaden a moderation-only IAM policy for assets or pricing.
 - A custom model ID must be bound (`SEEDREAM_MODEL_BINDINGS`,
   `SEEDANCE_MODEL_BINDINGS`, `SEED_UNDERSTANDING_MODEL_BINDINGS`); see [models-and-limits.md](models-and-limits.md).
-- Empty Seedance bindings add Flash alongside the selected default; explicit
-  lists remain authoritative. Use `seedance_2_5_flash` for Flash endpoints.
-  Regular 2.5 remains the default; there is no separate Flash tool or flag.
+- Empty Seedance bindings add 2.5 Flash, 2.6 and 2.6 Flash alongside the
+  selected default (regular 2.5 unless overridden). Explicit lists remain
+  authoritative. Bind endpoints to `seedance_2_5_flash`, `seedance_2_6` or
+  `seedance_2_6_flash` as appropriate. 2.6 Flash is a preview. Check
+  `video.availability_note` before using it.
 
 ### Provider hosts and timeouts
 

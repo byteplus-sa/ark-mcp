@@ -1,7 +1,7 @@
 """``seedance_create_task`` tool — create Seedance video tasks for any configured model.
 
-One tool covers every Seedance family (2.0, 2.0 Fast/Mini, 2.5 and 2.5 Flash).
-Regular 2.5 supports 4K; Flash supports 480p/720p without Draft mode.
+One tool covers the Seedance 2.0, 2.5 and 2.6 families, including Flash.
+Regular 2.5 and 2.6 support 4K. Only regular 2.5 supports Draft mode.
 The schema advertises the widest limits;
 the model's own limits are checked at runtime from the capability registry
 and every violation is reported at once.
@@ -73,7 +73,7 @@ class SeedanceCreateTaskInput(BaseModel):
         None,
         max_length=30,
         description=(
-            "Reference images (regular 2.5: 30; Flash: 10; see ark_list_models). Each entry is a URL "
+            "Reference images (regular 2.5/2.6 up to 30, Flash up to 10). Each entry is a URL "
             'string, "asset://<id>", or {"url", "role"} with role first_frame, last_frame or '
             "reference_image (default)."
         ),
@@ -81,14 +81,14 @@ class SeedanceCreateTaskInput(BaseModel):
     videos: list[SeedanceVideoInput] | None = Field(
         None,
         max_length=10,
-        description="Reference videos (regular 2.5: 10; Flash: 5; see ark_list_models). Entry forms as for images.",
+        description="Reference videos (regular 2.5/2.6 up to 10, Flash up to 5). Entry forms as for images.",
     )
     audios: list[SeedanceAudioInput] | None = Field(
         None,
         max_length=10,
         description=(
-            "Reference audio (regular 2.5: 10; Flash: 5; see ark_list_models). Entry forms as "
-            "for images. 2.5 and Flash accept audio alone; 2.0 also needs an image or video."
+            "Reference audio (regular 2.5/2.6 up to 10, Flash up to 5). Entry forms as "
+            "for images. 2.5 and 2.6 allow audio alone. 2.0 also needs an image or video."
         ),
     )
     model: str | None = Field(
@@ -101,7 +101,8 @@ class SeedanceCreateTaskInput(BaseModel):
     resolution: Literal["480p", "720p", "1080p", "4k"] | None = Field(
         None,
         description=(
-            "Regular 2.5 accepts all four resolutions. Flash accepts 480p and 720p. "
+            "2.6 accepts 720p, 1080p and 4k. 2.6 Flash accepts 720p and 1080p. "
+            "2.5 accepts all four resolutions. 2.5 Flash accepts 480p and 720p. "
             "Draft preview: 480p. Draft final: 1080p (default) or 4k. "
             "Per-model limits: ark_list_models."
         ),
@@ -109,7 +110,7 @@ class SeedanceCreateTaskInput(BaseModel):
     ratio: SeedanceRatio | None = Field(
         None,
         description=(
-            "Aspect ratio; 'adaptive' is the provider default. Seedance 2.5 edit, extend and "
+            "Aspect ratio; 'adaptive' is the provider default. Seedance 2.5/2.6 edit, extend and "
             "first/last-frame requests require it omitted or 'adaptive'."
         ),
     )
@@ -118,7 +119,7 @@ class SeedanceCreateTaskInput(BaseModel):
         ge=-1,
         le=30,
         description=(
-            "Seconds: -1 for auto, or 4 up to the model maximum (2.0: 15, 2.5: 30). Task type "
+            "Seconds: -1 for auto, or 4 up to the model maximum (2.0: 15, 2.5/2.6: 30). Task type "
             "'edit' requires -1 or omitted."
         ),
     )
@@ -128,7 +129,7 @@ class SeedanceCreateTaskInput(BaseModel):
     output_format: Literal["mp4", "mov"] | None = Field(
         None,
         description=(
-            "Container (2.5 and Flash). 'mov' is H.264 4:4:4 with PCM audio for "
+            "Container (2.5 and 2.6 families). 'mov' is H.264 4:4:4 with PCM audio for "
             "post-production; some players cannot play it."
         ),
     )
@@ -346,9 +347,10 @@ async def seedance_create_task(
     """Create Seedance video tasks, variations, or a free dry-run preview.
 
     Choose model and limits with ark_list_models(kind='video'); invalid requests
-    fail before submission. Regular 2.5 supports 4K. Flash supports 480p/720p.
-    Regular 2.5 Draft previews are 480p and finals are 1080p by default or 4K
-    when requested. Cost previews are static.
+    fail before submission. Regular 2.5 and 2.6 support 4K. 2.6 Flash is a preview
+    with provisional limits. Check video.availability_note and use dry_run until
+    API access is confirmed. Only regular 2.5 supports Draft. Previews are 480p
+    and finals are 1080p by default or 4K on request. Cost estimates are static.
     Submit via ark_job_submit, then poll task IDs with gen_task_get; never resubmit
     to poll, because each create starts new billed tasks.
     """

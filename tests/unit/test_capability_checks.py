@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 import pytest
 
 from ark_mcp.config.model_capabilities import (
-    SEEDANCE_2_5_TASK_TYPES,
+    SEEDANCE_OMNI_TASK_TYPES,
     ImageCapabilities,
     ModelFamily,
     VideoCapabilities,
@@ -46,7 +46,7 @@ SEEDANCE_2_5 = replace(
     draft_final_resolution="1080p",
     draft_final_resolutions=("1080p", "4k"),
     supports_audio_only_input=True,
-    supported_task_types=SEEDANCE_2_5_TASK_TYPES,
+    supported_task_types=SEEDANCE_OMNI_TASK_TYPES,
     supported_output_formats=("mp4", "mov"),
 )
 

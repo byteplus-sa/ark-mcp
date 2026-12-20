@@ -60,16 +60,28 @@ class TestSettings:
         assert bindings == {
             "dreamina-seedance-2-5-260628": "seedance_2_5",
             "dreamina-seedance-2-5-flash-261115": "seedance_2_5_flash",
+            "dreamina-seedance-2-6-261215": "seedance_2_6",
+            "dreamina-seedance-2-6-flash-261215": "seedance_2_6_flash",
         }
 
-    def test_flash_default_model_infers_family_without_duplicates(self) -> None:
-        settings = Settings(
-            _env_file=None, SEEDANCE_DEFAULT_MODEL="dreamina-seedance-2-5-flash-261115"
-        )
-        assert len(settings.seedance_model_bindings) == 1
-        assert settings.seedance_model_bindings[0].family == "seedance_2_5_flash"
+    @pytest.mark.parametrize(
+        "model, family",
+        [
+            ("dreamina-seedance-2-5-flash-261115", "seedance_2_5_flash"),
+            ("dreamina-seedance-2-6-261215", "seedance_2_6"),
+            ("dreamina-seedance-2-6-flash-261215", "seedance_2_6_flash"),
+        ],
+    )
+    def test_selected_default_infers_family_without_duplicates(
+        self, model: str, family: str
+    ) -> None:
+        settings = Settings(_env_file=None, SEEDANCE_DEFAULT_MODEL=model)
+        assert settings.seedance_default_model == model
+        assert [b.family for b in settings.seedance_model_bindings if b.model_id == model] == [
+            family
+        ]
 
-    def test_explicit_bindings_do_not_automatically_add_flash(self) -> None:
+    def test_explicit_bindings_are_not_augmented(self) -> None:
         settings = Settings(
             _env_file=None,
             SEEDANCE_MODEL_BINDINGS=[

@@ -21,6 +21,8 @@ with an actionable `ValueError`.
 | `SEEDANCE_2_MINI` | `seedance_2_mini` |
 | `SEEDANCE_2_5` | `seedance_2_5` |
 | `SEEDANCE_2_5_FLASH` | `seedance_2_5_flash` |
+| `SEEDANCE_2_6` | `seedance_2_6` |
+| `SEEDANCE_2_6_FLASH` | `seedance_2_6_flash` |
 | `SEED_2_1_PRO` | `seed_2_1_pro` |
 | `SEED_2_1_TURBO` | `seed_2_1_turbo` |
 
@@ -28,7 +30,8 @@ The binding enums (`config/env.py`):
 
 - `SeedreamFamily`: `SEEDREAM_5_5 = "seedream_5_5"`, `PRO = "pro"`, `LITE = "lite"`, `V4X = "4x"`.
 - `SeedanceFamily`: `STANDARD = "standard"`, `FAST = "fast"`, `MINI = "mini"`,
-  `SEEDANCE_2_5 = "seedance_2_5"`, `SEEDANCE_2_5_FLASH = "seedance_2_5_flash"`.
+  `SEEDANCE_2_5 = "seedance_2_5"`, `SEEDANCE_2_5_FLASH = "seedance_2_5_flash"`,
+  `SEEDANCE_2_6 = "seedance_2_6"`, `SEEDANCE_2_6_FLASH = "seedance_2_6_flash"`.
 - `SeedUnderstandingFamily`: `PRO = "pro"`, `TURBO = "turbo"`.
 
 ## Image capabilities (`ImageCapabilities`)
@@ -123,47 +126,47 @@ The three Seedance 2.0 families share: `max_reference_images=9`,
 `supports_service_tier_flex=False`, `duration_range=(4, 15)`,
 `priority_range=(0, 9)`, `execution_expires_after_range=(3600, 259200)`.
 
-Only `supported_resolutions` differs:
+The server checks output resolution against the selected family, including for custom endpoints.
 
 | Family | `supported_resolutions` |
 |---|---|
 | `seedance_2_5` | `("480p", "720p", "1080p", "4k")` |
 | `seedance_2_5_flash` | `("480p", "720p")` |
+| `seedance_2_6` | `("720p", "1080p", "4k")` |
+| `seedance_2_6_flash` (preview) | `("720p", "1080p")` |
 | `MINI` | `("480p", "720p")` |
 | `FAST` | `("480p", "720p")` |
 | `STANDARD` | `("480p", "720p", "1080p", "4k")` |
 
-> Seedance 2.5 differs from the 2.0 families in duration
-> (`duration_range=(4, 30)` versus `(4, 15)`; `-1` for auto is accepted
-> separately) and reference counts (`max_reference_images=30`,
-> `max_reference_videos=10`, `max_reference_audios=10`). All four resolutions,
-> including `4k`, use the same regular 2.5 model. Flash shares the 2.5 duration
-> range but has reference limits of 10 images, 5 videos and 5 audios (20 total),
-> and supports only 480p/720p and no Draft mode.
-> Both 2.5 families set `supports_audio_only_input=True`,
-> `supported_task_types=("auto", "reference", "edit", "extend")`, and
-> `supported_output_formats=("mp4", "mov")`.
->
-> No additional model or feature flag is required for 4K. Custom endpoints
-> bound to `seedance_2_5` share these same resolution limits.
->
-> Only regular 2.5 supports Draft mode. Draft previews are `480p`.
-> Discovery reports the default final resolution as `draft_final_resolution`
-> (`1080p`) and the accepted values as `draft_final_resolutions`
-> (`["1080p", "4k"]`). Models without Draft support report `null` and
-> `[]`, respectively.
+**Seedance 2.5 and 2.6** accept 4–30 seconds or `-1` for automatic duration.
+The server accepts up to 30 images, 10 videos and 10 audio clips for regular
+models, or 10 images, 5 videos and 5 audio clips for Flash. It accepts audio
+as the only media input, `auto`, `reference`, `edit` or `extend` as task types,
+and `mp4` or `mov` as output formats.
 
-The GA [create-task API](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/create-video-generation-task-api)
-(accessed 2026-11-16) confirms Flash's 10/5/5 reference limits. Drafts created
-at or after **2026-10-28 10:00 UTC+8** (02:00 UTC) are valid for **14 days**;
-earlier Drafts retain **seven days**. The local check selects the window using
-the provider's creation timestamp, not the current date. Missing or unparsable
-timestamps leave the expiry decision to the provider.
-
+**Seedance 2.6 Flash is a preview.** The [Flash model page](https://ai.byteplus.com/ark/region:ap-southeast-1/model/detail?name=dreamina-seedance-2-6-flash)
+lists 720p and 1080p, 4–30 seconds, and reference, edit and extension tasks.
 The [create-task API](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/create-video-generation-task-api)
-and [Seedance 2.5 Draft tutorial](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/seedance-2-5)
-(accessed 2026-12-01) document 4K for regular 2.5 generation and Draft finals.
-Dry runs preview local validation and the request sent to the provider.
+lists Flash API access as forthcoming (checked 2026-12-20). Until access is
+confirmed, use `dry_run=true`. For 2.6 Flash, reference counts, audio-only
+input, explicit task hints and format choices follow 2.5 Flash for local
+validation. Provider acceptance of those options is unverified.
+`ark_list_models` flags this in `video.availability_note` for every
+`seedance_2_6_flash` binding, including custom endpoints.
+
+**Only regular 2.5 supports Draft mode.** Draft previews are `480p`.
+Discovery reports the default final resolution as `draft_final_resolution`
+(`1080p`) and the accepted values as `draft_final_resolutions`
+(`["1080p", "4k"]`). Models without Draft support report `null` and
+`[]`, respectively. Drafts created at or after **2026-10-28 10:00 UTC+8**
+(02:00 UTC) are valid for **14 days**. Earlier Drafts retain **seven days**.
+Missing or unparsable creation timestamps leave the expiry decision to the
+provider.
+
+The [Seedance 2.6 model page](https://ai.byteplus.com/ark/region:ap-southeast-1/model/detail?name=dreamina-seedance-2-6)
+and [2.6 and 2.5 tutorial](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/seedance-2-5-and-2-6)
+(checked 2026-12-20) document 4K on both regular models and 4K Draft finals
+on regular 2.5.
 
 **Every Seedance model is called through one tool, `seedance_create_task`.**
 Its input schema advertises the widest limits; at runtime the tool checks the
@@ -261,7 +264,7 @@ custom endpoint IDs without a catalog match retain built-in estimates.
 | Env var | Format | Default |
 |---|---|---|
 | `SEEDREAM_MODEL_BINDINGS` | JSON array of `{"model_id": str, "family": "seedream_5_5"\|"pro"\|"lite"\|"4x"}` | `[]` |
-| `SEEDANCE_MODEL_BINDINGS` | JSON array of `{"model_id": str, "family": "standard"\|"fast"\|"mini"\|"seedance_2_5"\|"seedance_2_5_flash"}` | `[]` |
+| `SEEDANCE_MODEL_BINDINGS` | JSON array of `{"model_id": str, "family": "standard"\|"fast"\|"mini"\|"seedance_2_5"\|"seedance_2_5_flash"\|"seedance_2_6"\|"seedance_2_6_flash"}` | `[]` |
 | `SEED_UNDERSTANDING_MODEL_BINDINGS` | JSON array of `{"model_id": str, "family": "pro"\|"turbo"}` | `[]` |
 | `SEEDREAM_MODEL_FAMILY` | single family string | `""` |
 | `SEEDANCE_MODEL_FAMILY` | single family string | `""` |
@@ -287,16 +290,18 @@ from the model ID string):
    from the default model ID + that family.
 3. If both are empty and the default model ID equals a recognized built-in
    ID, its known family is used (Seedream `SEEDREAM_5_5` or legacy `PRO`,
-   Seedance `STANDARD`, `SEEDANCE_2_5`, or `SEEDANCE_2_5_FLASH`,
+   Seedance `STANDARD`, `SEEDANCE_2_5`, `SEEDANCE_2_5_FLASH`, `SEEDANCE_2_6`
+   or `SEEDANCE_2_6_FLASH`,
    Seed understanding `TURBO` for the default `dola-seed-2-1-turbo-260628`,
    and `PRO` for `dola-seed-evolving` when explicitly opted in).
 4. Otherwise (custom default model, no family, no bindings) → startup fails
    with `ValueError`.
 
 When synthesizing Seedance bindings from an empty list, the server also adds
-`dreamina-seedance-2-5-flash-261115` as `seedance_2_5_flash`, unless it is already
-the default. Explicit non-empty binding lists are never augmented. Regular
-2.5 remains the default when `SEEDANCE_DEFAULT_MODEL` is omitted.
+2.5 Flash, 2.6 and 2.6 Flash (preview), skipping the selected default if
+already present. Non-empty lists are authoritative. Regular 2.5 remains the
+default when `SEEDANCE_DEFAULT_MODEL` is omitted. See the
+[model IDs and bindings](configuration.md#seedance-26-and-26-flash).
 
 ## Validation rules
 

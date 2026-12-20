@@ -142,8 +142,8 @@ result lists every variation in `tasks` (`index`, `task_id` or `error`) with
 `all_terminal` tells you when to stop, and `output_dir` writes finished videos
 locally). **Never resubmit `seedance_create_task` to poll**: that starts new
 billed tasks. Use `dry_run=true` first to check the request bodies and
-estimated cost of every variation without billing. `draft=true` works with
-variations; `draft_task_id` requires `variations=1`.
+estimated cost of every variation without billing. Only regular 2.5 supports
+Draft mode. Use `draft=true` with variations or `draft_task_id` with `variations=1`.
 
 ### Cost
 
