@@ -251,7 +251,7 @@ _SEEDANCE_RESOLUTIONS: dict[SeedanceFamily, tuple[str, ...]] = {
     SeedanceFamily.SEEDANCE_2_5: ("480p", "720p", "1080p", "4k"),
     SeedanceFamily.SEEDANCE_2_5_FLASH: ("480p", "720p"),
     SeedanceFamily.SEEDANCE_2_6: ("720p", "1080p", "4k"),
-    SeedanceFamily.SEEDANCE_2_6_FLASH: ("720p", "1080p"),
+    SeedanceFamily.SEEDANCE_2_6_FLASH: ("480p", "720p", "1080p"),
 }
 _SEEDANCE_2_0_FAMILIES = {
     SeedanceFamily.STANDARD: ModelFamily.SEEDANCE_2,
@@ -268,15 +268,6 @@ def _seedance_capabilities() -> dict[str, VideoCapabilities]:
         legacy = _SEEDANCE_2_0_FAMILIES.get(family)
         is_flash = family in (SeedanceFamily.SEEDANCE_2_5_FLASH, SeedanceFamily.SEEDANCE_2_6_FLASH)
         draft = family is SeedanceFamily.SEEDANCE_2_5
-        # The Flash 2.6 card specifies resolutions and duration. Until its full API
-        # contract ships, use the existing Flash limits for local request validation.
-        note = None
-        if family is SeedanceFamily.SEEDANCE_2_6_FLASH:
-            note = (
-                "Preview. BytePlus lists API access as forthcoming. Use dry_run until access "
-                "is confirmed. Reference counts, audio-only input, task hints and output "
-                "formats use provisional 2.5 Flash limits."
-            )
         images, videos, audios = (10, 5, 5) if is_flash else (30, 10, 10)
         if legacy:
             images, videos, audios = 9, 3, 3
@@ -300,7 +291,6 @@ def _seedance_capabilities() -> dict[str, VideoCapabilities]:
             supports_audio_only_input=not legacy,
             supported_task_types=() if legacy else SEEDANCE_OMNI_TASK_TYPES,
             supported_output_formats=() if legacy else ("mp4", "mov"),
-            availability_note=note,
         )
     return capabilities
 

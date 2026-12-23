@@ -166,14 +166,10 @@ def task_type_constraint_violations(
     ratio: str | None,
     duration: int | None,
     has_videos: bool,
+    has_audios: bool,
     image_roles: list[str | None],
 ) -> list[str]:
-    """Return every documented Seedance 2.5/2.6 task-type constraint the request breaks.
-
-    The provider rejects these combinations with
-    ``InvalidParameter.TaskTypeConstraint`` after billing a submission slot, so
-    they are rejected locally with the fix spelled out instead.
-    """
+    """Validate frame inputs and omni-reference constraints before submitting a task."""
     violations: list[str] = []
     ratio_is_fixed = ratio is not None and ratio != _ADAPTIVE_RATIO
     if task_type in ("edit", "extend"):
@@ -191,8 +187,24 @@ def task_type_constraint_violations(
             "omni_reference_task_type 'edit' requires duration omitted or -1 (the output "
             f"follows the source video); got {duration}."
         )
-    has_frame_image = any(role in _FRAME_ROLES for role in image_roles)
-    if ratio_is_fixed and task_type not in ("edit", "extend") and has_frame_image:
+    if not any(role in _FRAME_ROLES for role in image_roles):
+        return violations
+
+    if (
+        image_roles.count("first_frame") != 1
+        or image_roles.count("last_frame") > 1
+        or any(role not in _FRAME_ROLES for role in image_roles)
+    ):
+        violations.append(
+            "Frame inputs require exactly one first_frame and optionally one last_frame "
+            "with no other images."
+        )
+    if has_videos or has_audios or task_type not in (None, "auto"):
+        violations.append(
+            "Frame inputs cannot be combined with reference videos, reference audio or an "
+            "explicit omni_reference_task_type other than 'auto'."
+        )
+    if ratio_is_fixed and task_type not in ("edit", "extend"):
         violations.append(
             "First-frame and first/last-frame requests require ratio omitted or "
             f"'{_ADAPTIVE_RATIO}' (the output follows the first frame); got '{ratio}'."

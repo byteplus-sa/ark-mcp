@@ -38,7 +38,7 @@ products plus artifact access and an optional media upload helper:
 | **Seed Audio** | `seed_audio_generate` | Background-task full-scene audio generation. The default 1.0 uses Seed Speech. Select 1.5 explicitly for ModelArk media-guided generation, stem separation, and video translation or dubbing. [Inputs and examples](docs/tools.md#seed_audio_generate) |
 | **Seed TTS 3.0** | `seed_tts_generate` | Background-task text-to-speech with `dola-seed-tts-3.0`, required `voice_id`, and exactly one `text` or `ssml`; aggregates HTTP JSONL into a complete persisted audio artifact, not a live MCP audio stream. [Guide and verification limits](docs/seed-tts.md) |
 | **Seedream** | `seedream_generate_image` | One background-task image tool through ModelArk: [Seedream 5.5](https://byteplus-sa.github.io/ark-mcp/tool-reference/seedream-generate-image/#seedream-5-5) by default, generation/reference and point/box editing, native transparent PNGs, auto backgrounds, standard-only optimization, 1K/1.5K/2K presets and explicit sizes including 4K UHD (`3840x2160`), hashed safety IDs, provider image metadata, 1-10 variations and dry runs. Pro retains transparency-preserving edits; batches are Lite/4.x only. Layer decomposition/OCR are not exposed |
-| **Seedance** | `seedance_create_task` | Choose regular 2.5 (default), 2.5 Flash, [2.6 or 2.6 Flash preview](docs/configuration.md#seedance-26-and-26-flash) with `ark_list_models(kind='video')`. Legacy 2.0 is configurable. Regular 2.5 and 2.6 support 4K. Only regular 2.5 supports [480p Drafts with 1080p or 4K finals](docs/tools.md#draft-mode). Submit 1-5 variations through a background job or use `dry_run` for a free preview. Poll with `gen_task_get`. |
+| **Seedance** | `seedance_create_task` | Choose regular 2.5 (default), 2.5 Flash, [2.6 or 2.6 Flash](docs/configuration.md#seedance-26-and-26-flash) with `ark_list_models(kind='video')`. Legacy 2.0 is configurable. Regular 2.5 and 2.6 support 4K. Only regular 2.5 supports [480p Drafts with 1080p or 4K finals](docs/tools.md#draft-mode). Submit 1-5 variations through a background job or use `dry_run` for a free preview. Poll with `gen_task_get`. |
 | **Generation tasks** | `gen_task_get`, `gen_task_list`, `gen_task_cancel_or_delete` | Seedance video task lifecycle: batched status checks (1-50 IDs) with provider-reported generation settings, derived queue timing and optionally background output persistence, cursor-paged listing of your own tasks, and guarded cancel/delete |
 | **OmniHuman 2.0** | `omnihuman_create_task`, `omnihuman_get_task`, `omnihuman_cancel_task` | Image + audio to talking-avatar video through BytePlus Vision AI; background-task submission, polling with durable video persistence, and queue cancel (gated by `BYTEPLUS_OMNIHUMAN_ENABLED` and `BYTEPLUS_CV_API_KEY`, disabled by default) |
 | **Seed 2.1 Understanding** | `seed_understand` | Background-task video/image understanding and reasoning through ModelArk Chat Completions; always thinks, returns only the final answer, enforces JSON Schemas, and can save the answer to a local file |
@@ -128,14 +128,19 @@ Base64 before calling the provider. The table lists the accepted references.
 | `seedance_create_task` (regular 2.5 / 2.6) | Image | ✓ | ✓ | — | `first_frame` · `last_frame` · `reference_image` | 30 | — |
 | `seedance_create_task` (regular 2.5 / 2.6) | Video | ✓ | — | — | `reference_video` | 10 | URL only |
 | `seedance_create_task` (regular 2.5 / 2.6) | Audio | ✓ | ✓ | — | `reference_audio` | 10 | May be the sole input |
-| `seedance_create_task` (2.5 Flash / 2.6 Flash preview) | Image | ✓ | ✓ | — | `first_frame` · `last_frame` · `reference_image` | 10 | — |
-| `seedance_create_task` (2.5 Flash / 2.6 Flash preview) | Video | ✓ | — | — | `reference_video` | 5 | URL only |
-| `seedance_create_task` (2.5 Flash / 2.6 Flash preview) | Audio | ✓ | ✓ | — | `reference_audio` | 5 | May be the sole input |
+| `seedance_create_task` (2.5 Flash / 2.6 Flash) | Image | ✓ | ✓ | — | `first_frame` · `last_frame` · `reference_image` | 10 | — |
+| `seedance_create_task` (2.5 Flash / 2.6 Flash) | Video | ✓ | — | — | `reference_video` | 5 | URL only |
+| `seedance_create_task` (2.5 Flash / 2.6 Flash) | Audio | ✓ | ✓ | — | `reference_audio` | 5 | May be the sole input |
 | `seed_audio_generate` (1.0) | Audio | ✓ | ✓ | ✓ | — | 3 | Exclusive w/ image |
 | `seed_audio_generate` (1.0) | Image | ✓ | ✓ | — | — | 1 | Exclusive w/ audio |
 | `seed_audio_generate` (1.5) | Audio | ✓ | ✓ | — | reference or separation | 6 references or 1 separation source | WAV or MP3; inline separation uses a Base64 data URI |
 | `seed_audio_generate` (1.5) | Image | ✓ | ✓ | — | reference | 1 | Use with text as the sole media reference |
 | `seed_audio_generate` (1.5) | Video | ✓ | — | — | reference or dubbing | 1 | HTTPS. Trusted local mode also accepts authorized TOS URLs. |
+
+**Seedance frame inputs** require one `first_frame` and allow one optional
+`last_frame`. Keep them separate from reference images, videos and audio.
+A bare image URL selects `reference_image`. See the
+[frame example](docs/use-cases.md#11-firstlast-frame-video-generation).
 
 > Variations are a field on the base tools (`variations` on
 > `seedream_generate_image`, `seed_audio_generate` with 1.0, and
@@ -281,11 +286,10 @@ requested.
 
 **Select Seedance 2.6** with `model="dreamina-seedance-2-6-261215"` for
 720p, 1080p or 4K. **2.6 Flash** (`dreamina-seedance-2-6-flash-261215`) supports
-720p and 1080p. Both accept 4–30 seconds. BytePlus lists
-[Flash API access as forthcoming](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/create-video-generation-task-api).
-Check `video.availability_note` and use `dry_run=true` until access is confirmed.
-Its reference limits and optional fields are provisional. If you set
-`SEEDANCE_MODEL_BINDINGS`, include each model you want to use.
+480p, 720p or 1080p. The [ModelArk API](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/create-video-generation-task-api)
+defaults to 720p for both models. Both accept 4–30 seconds without Draft.
+If you set `SEEDANCE_MODEL_BINDINGS`, include each model you want to use.
+Verify account access separately from discovery and dry runs.
 
 > [!IMPORTANT]
 > **Upgrading:** `SEEDANCE_DEFAULT_MODEL` now defaults to Seedance 2.5. If

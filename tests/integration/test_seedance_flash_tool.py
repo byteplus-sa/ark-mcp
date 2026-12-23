@@ -72,13 +72,14 @@ async def test_flash_discovery_shares_the_existing_tool_and_keeps_regular_defaul
     assert set(models) == {MODEL, "dreamina-seedance-2-5-260628", REGULAR_26, FLASH_26}
     for model_id, family, resolutions, refs in [
         (REGULAR_26, "seedance_2_6", ["720p", "1080p", "4k"], (30, 10, 10)),
-        (FLASH_26, "seedance_2_6_flash", ["720p", "1080p"], (10, 5, 5)),
+        (FLASH_26, "seedance_2_6_flash", ["480p", "720p", "1080p"], (10, 5, 5)),
     ]:
         model = models[model_id]
         assert model["tool"] == "seedance_create_task"
         assert model["family"] == family
         assert model["is_default"] is False
         limits = model["video"]
+        assert limits["availability_note"] is None
         assert limits["resolutions"] == resolutions
         assert limits["duration_seconds"] == [4, 30]
         assert limits["supports_draft"] is False
@@ -88,8 +89,6 @@ async def test_flash_discovery_shares_the_existing_tool_and_keeps_regular_defaul
             tuple(limits[f"max_reference_{kind}"] for kind in ("images", "videos", "audios"))
             == refs
         )
-    assert models[REGULAR_26]["video"]["availability_note"] is None
-    assert "dry_run" in models[FLASH_26]["video"]["availability_note"]
     flash = models[MODEL]
     assert (flash["family"], flash["tool"], flash["is_default"]) == (
         "seedance_2_5_flash",
@@ -389,7 +388,9 @@ async def test_custom_flash_endpoint_keeps_flash_limits(
     assert captured_creates == []
 
 
-@pytest.mark.parametrize("model,resolution", [(REGULAR_26, "4k"), (FLASH_26, "1080p")])
+@pytest.mark.parametrize(
+    "model,resolution", [(REGULAR_26, "4k"), (FLASH_26, "480p"), (FLASH_26, "1080p")]
+)
 async def test_2_6_preview_and_variations_use_the_selected_model(
     flash_ctx: FakeContext,
     captured_creates: list[SeedanceCreateProviderRequest],
@@ -422,13 +423,31 @@ async def test_2_6_preview_and_variations_use_the_selected_model(
         r.model_dump(exclude_none=True) for r in captured_creates
     ]:
         assert (body["model"], body["resolution"], body["duration"]) == (model, resolution, 30)
+        assert "draft" not in body
         assert body["omni_reference_task_type"] == "extend"
         assert body["output_format"] == "mov"
 
 
-@pytest.mark.parametrize(
-    "model,resolution", [(REGULAR_26, "480p"), (FLASH_26, "480p"), (FLASH_26, "4k")]
-)
+@pytest.mark.parametrize("model", [REGULAR_26, FLASH_26])
+@pytest.mark.parametrize("roles", [["first_frame"], ["first_frame", "last_frame"]])
+async def test_2_6_frame_inputs_keep_their_roles(
+    flash_ctx: FakeContext, model: str, roles: list[str]
+) -> None:
+    request = SeedanceCreateTaskInput.model_validate(
+        {
+            "model": model,
+            "images": [{"url": f"https://example.com/{role}.png", "role": role} for role in roles],
+            "ratio": "adaptive",
+            "dry_run": True,
+        }
+    )
+    result = await seedance_create_task(request, flash_ctx)
+    assert isinstance(result, SeedanceCreateTaskOutput)
+    assert result.preview is not None
+    assert [item["role"] for item in result.preview.requests[0]["content"]] == roles
+
+
+@pytest.mark.parametrize("model,resolution", [(REGULAR_26, "480p"), (FLASH_26, "4k")])
 async def test_2_6_rejects_unsupported_resolutions_before_submission(
     flash_ctx: FakeContext,
     captured_creates: list[SeedanceCreateProviderRequest],
@@ -464,14 +483,14 @@ async def test_custom_2_6_bindings_control_discovery_and_default_routing(
         "1080p",
         "4k",
     )
-    assert registry.resolve_video_model(None).availability_note
+    assert registry.resolve_video_model(None).availability_note is None
     with pytest.raises(ValueError, match="resolution"):
         await seedance_create_task(
             SeedanceCreateTaskInput(prompt="A boat", resolution="4k"), flash_ctx
         )
     result = await seedance_create_task(
-        SeedanceCreateTaskInput(prompt="A boat", resolution="720p"), flash_ctx
+        SeedanceCreateTaskInput(prompt="A boat", resolution="480p"), flash_ctx
     )
     assert isinstance(result, SeedanceCreateTaskOutput)
     assert result.family == "seedance_2_6_flash"
-    assert [request.model for request in captured_creates] == ["ep-speed"]
+    assert [(r.model, r.resolution) for r in captured_creates] == [("ep-speed", "480p")]

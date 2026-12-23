@@ -63,7 +63,7 @@ Family values: Seedream `seedream_5_5` / `pro` / `lite` / `4x`; Seedance `standa
 | Seedance | `dreamina-seedance-2-5-260628` | 2.5 |
 | Seedance 2.5 Flash | `dreamina-seedance-2-5-flash-261115` | `seedance_2_5_flash` |
 | Seedance 2.6 | `dreamina-seedance-2-6-261215` | `seedance_2_6` |
-| Seedance 2.6 Flash (preview) | `dreamina-seedance-2-6-flash-261215` | `seedance_2_6_flash` |
+| Seedance 2.6 Flash | `dreamina-seedance-2-6-flash-261215` | `seedance_2_6_flash` |
 | Seedance 2.0 (opt-in) | `dreamina-seedance-2-0-260128` | Standard |
 | Understanding | `dola-seed-2-1-turbo-260628` | Turbo |
 | Understanding (opt-in) | `dola-seed-evolving` | Pro |
@@ -101,13 +101,10 @@ ModelArk documents 4K for ordinary generation and Draft finals. See the
 | 2.5 (default) | 480p, 720p, 1080p, 4k | 4-30 s | 30 / 10 / 10 | Yes (1080p default, 4k optional) | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
 | 2.5 Flash | 480p, 720p | 4-30 s | 10 / 5 / 5 | No | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
 | 2.6 | 720p, 1080p, 4k | 4–30 s | 30 / 10 / 10 | No | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
-| 2.6 Flash (preview) | 720p, 1080p | 4–30 s | 10 / 5 / 5 | No | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
+| 2.6 Flash | 480p, 720p, 1080p | 4–30 s | 10 / 5 / 5 | No | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
 
-**2.6 Flash is provisional.** The [model page](https://ai.byteplus.com/ark/region:ap-southeast-1/model/detail?name=dreamina-seedance-2-6-flash)
-specifies resolution, duration and no Draft. The [create API](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/create-video-generation-task-api)
-lists Flash access as forthcoming. Reference counts, audio-only input, task hints
-and output formats use 2.5 Flash limits for local validation. Check
-`video.availability_note` and use `dry_run` until provider access is confirmed.
+**Both 2.6 models default to 720p** when `resolution` is omitted. A 480p
+Flash request creates an ordinary video. See the [create API](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/create-video-generation-task-api).
 
 - **Ratios** for every family: `16:9`, `4:3`, `1:1`, `3:4`, `9:16`, `21:9`, `adaptive`.
 - **Duration `-1` (auto)** is accepted by every family in addition to the range.

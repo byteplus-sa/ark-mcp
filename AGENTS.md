@@ -37,9 +37,10 @@ separate tools. The flow is discovery → create → poll:
   (default) and 2.6. Both newer generations support up to 30s, structured
   editing and native extension. Regular 2.6 (`dreamina-seedance-2-6-261215`,
   family `seedance_2_6`) supports 720p/1080p/4K. 2.6 Flash
-  (`dreamina-seedance-2-6-flash-261215`, family `seedance_2_6_flash`) is a
-  720p/1080p preview. Check `video.availability_note` for provisional limits
-  and use `dry_run` until provider access is confirmed. Neither supports Draft.
+  (`dreamina-seedance-2-6-flash-261215`, family `seedance_2_6_flash`) supports
+  480p/720p/1080p. Both default to 720p and neither supports Draft.
+  For frame-based requests, supply one `first_frame` and optionally one
+  `last_frame`. Do not mix frame inputs with reference images, videos or audio.
   Seedance 2.5 uses `dreamina-seedance-2-5-260628` for all supported
   resolutions, including `resolution="4k"`; no separate model or feature gate.
   Seedance 2.5 Flash (`dreamina-seedance-2-5-flash-261115`, family

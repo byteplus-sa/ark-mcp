@@ -133,7 +133,7 @@ The server checks output resolution against the selected family, including for c
 | `seedance_2_5` | `("480p", "720p", "1080p", "4k")` |
 | `seedance_2_5_flash` | `("480p", "720p")` |
 | `seedance_2_6` | `("720p", "1080p", "4k")` |
-| `seedance_2_6_flash` (preview) | `("720p", "1080p")` |
+| `seedance_2_6_flash` | `("480p", "720p", "1080p")` |
 | `MINI` | `("480p", "720p")` |
 | `FAST` | `("480p", "720p")` |
 | `STANDARD` | `("480p", "720p", "1080p", "4k")` |
@@ -144,17 +144,13 @@ models, or 10 images, 5 videos and 5 audio clips for Flash. It accepts audio
 as the only media input, `auto`, `reference`, `edit` or `extend` as task types,
 and `mp4` or `mov` as output formats.
 
-**Seedance 2.6 Flash is a preview.** The [Flash model page](https://ai.byteplus.com/ark/region:ap-southeast-1/model/detail?name=dreamina-seedance-2-6-flash)
-lists 720p and 1080p, 4–30 seconds, and reference, edit and extension tasks.
-The [create-task API](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/create-video-generation-task-api)
-lists Flash API access as forthcoming (checked 2026-12-20). A Singapore
-smoke test on that date generated and retrieved a four-second 720p silent
-video from text on each 2.6 model. Access can vary by account. Use
-`dry_run=true` until access is confirmed. For 2.6 Flash, reference counts, audio-only
-input, explicit task hints and format choices follow 2.5 Flash for local
-validation. Provider acceptance of those options is unverified.
-`ark_list_models` flags this in `video.availability_note` for every
-`seedance_2_6_flash` binding, including custom endpoints.
+**Both 2.6 models default to 720p.** The [create-task API](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/create-video-generation-task-api)
+also supports 480p for 2.6 Flash as an ordinary generation. The
+[model release notes](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/model-release-announcement)
+list both models. `ark_list_models` returns `null` for `video.availability_note`
+on both families, including custom endpoints. Verify account access separately
+from discovery and dry runs. A Singapore smoke test on 2026-12-20 generated
+and retrieved a four-second silent 720p video from text on each 2.6 model.
 
 **Only regular 2.5 supports Draft mode.** Draft previews are `480p`.
 Discovery reports the default final resolution as `draft_final_resolution`
@@ -300,7 +296,7 @@ from the model ID string):
    with `ValueError`.
 
 When synthesizing Seedance bindings from an empty list, the server also adds
-2.5 Flash, 2.6 and 2.6 Flash (preview), skipping the selected default if
+2.5 Flash, 2.6 and 2.6 Flash, skipping the selected default if
 already present. Non-empty lists are authoritative. Regular 2.5 remains the
 default when `SEEDANCE_DEFAULT_MODEL` is omitted. See the
 [model IDs and bindings](configuration.md#seedance-26-and-26-flash).

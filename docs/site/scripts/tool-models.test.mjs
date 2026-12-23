@@ -81,7 +81,7 @@ test("image and video tables distinguish defaults, custom IDs and gated models",
   assert.match(image, /id="seedream-5-5"/);
 });
 
-test("Seedance 2.6 distinguishes regular 4K from the Flash preview", () => {
+test("Seedance 2.6 distinguishes regular 4K from Flash 480p", () => {
   const rows = toolPage(tool("seedance_create_task")).split("\n");
   const regular = rows.find((line) =>
     line.includes("dreamina-seedance-2-6-261215"),
@@ -90,10 +90,8 @@ test("Seedance 2.6 distinguishes regular 4K from the Flash preview", () => {
     line.includes("dreamina-seedance-2-6-flash-261215"),
   );
   assert.match(regular, /seedance_2_6`.*720p\/1080p\/4K.*no Draft/);
-  assert.match(flash, /seedance_2_6_flash.*720p\/1080p.*no Draft/);
-  assert.match(flash, /preview/i);
-  assert.match(flash, /dry_run=true/);
-  assert.doesNotMatch(flash, /4K|480p/);
+  assert.match(flash, /seedance_2_6_flash.*480p\/720p\/1080p.*no Draft/);
+  assert.doesNotMatch(flash, /4K|preview/i);
   assert.doesNotMatch(regular, /480p/);
 });
 
