@@ -4,6 +4,13 @@ Release entries below are historical records, not current setup instructions.
 For the removal of JWT authentication and migration to shared-key HTTP, see
 [breaking-change migration](self-hosting.md#breaking-change-migration).
 
+## [0.8.0](https://github.com/byteplus-sa/ark-mcp/compare/v0.7.0...v0.8.0) (2026-12-23)
+
+
+### Features
+
+* support Seedance 2.6 Flash 480p and validate frame inputs ([#154](https://github.com/byteplus-sa/ark-mcp/issues/154)) ([781d5d1](https://github.com/byteplus-sa/ark-mcp/commit/781d5d12680c377dbd9d7b9e2d9fb88442c24090))
+
 ## [0.7.0](https://github.com/byteplus-sa/ark-mcp/compare/v0.6.1...v0.7.0) (2026-12-20)
 
 
