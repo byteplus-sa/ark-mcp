@@ -38,10 +38,9 @@ Needs `BYTEPLUS_MODELARK_API_KEY`. Video is **asynchronous**: `seedance_create_t
 
 - **2.6** uses `dreamina-seedance-2-6-261215` at 720p, 1080p or 4K with up to
   30 images, 10 videos and 10 audio clips. **2.6 Flash** uses
-  `dreamina-seedance-2-6-flash-261215` at 720p or 1080p. Both accept 4–30 s
-  and reject Draft. Flash API access is forthcoming. Its reference counts,
-  audio-only input, task hints and output formats are provisional. Check
-  `video.availability_note` and use `dry_run` until access is confirmed.
+  `dreamina-seedance-2-6-flash-261215` at 480p, 720p or 1080p with up to
+  10 images, 5 videos and 5 audio clips. Both default to 720p, accept
+  4–30 s and reject Draft.
 - **2.5**: up to 30 s single pass, including 4K through `resolution="4k"` on the same model; richer references, structured editing and native extension (`omni_reference_task_type`), `mov` output, Draft mode, audio-only input. No extra feature flag or model.
 - **2.5 Flash**: select `dreamina-seedance-2-5-flash-261115` on the same tool for
   480p/720p reference/edit/extend generation, with up to 10 images,
@@ -55,16 +54,16 @@ Family limits (resolutions, durations, reference counts, Draft final resolution)
 
 ### Inputs and media rules
 
-- **At least one of `prompt`, `images`, `videos`, `audios`** is required (except with `draft_task_id`). Text-only is valid text-to-video; audio-only works on both 2.5 variants and regular 2.6.
+- **At least one of `prompt`, `images`, `videos`, `audios`** is required (except with `draft_task_id`). Text-only input works on all families. Seedance 2.5 and 2.6 support audio-only input, including Flash.
 - **Media is URL-only for video.** Every video reference must be an HTTPS URL or `asset://<asset_id>`. Images and audio also accept inline Base64 (size- and MIME-checked), but prefer URLs; local files go through `media_upload` first ([understanding-media-assets.md](understanding-media-assets.md)).
 - **Private and link-local hosts are rejected** (SSRF policy); the URL must be publicly fetchable by the provider while the task is queued.
 - **`asset://<asset_id>`** references the private asset library and is the only way to use AIGC virtual portraits, verified real people, and copyright IP. The asset must be `Active`. When AK/SK are configured and `SEEDANCE_ASSET_PREFLIGHT` is on, the server checks references before submitting (dry runs included): `Processing` or `Failed` assets fail fast with `asset_not_active`; a not-found lookup does **not** block, because console-authorized and copyright IP assets belong to other accounts.
-- **Image roles:** `first_frame`, `last_frame`, `reference_image` (default for bare URLs). Videos and audios have a fixed role.
+- **Frame inputs** require exactly one `first_frame` and allow at most one `last_frame`. Omit `omni_reference_task_type` and keep reference images, videos and audio out of frame-based requests. A bare URL or `{"url": "..."}` selects `reference_image`. To set the first frame, pass `{"url": "https://cdn.example.com/start.jpg", "role": "first_frame"}`.
 - **Prompt length:** schema max 32,000 characters; ModelArk recommends staying near 1,000 English words.
 
 ### Task types and auto-locked parameters
 
-On both 2.5 variants and regular 2.6, `omni_reference_task_type` (`auto`, `reference`, `edit`, `extend`) forces the task type when auto-detection is ambiguous. **Write the prompt to match the type**, otherwise the provider fails the task with `TaskTypeMismatch`.
+On 2.5 and 2.6, including Flash, `omni_reference_task_type` (`auto`, `reference`, `edit`, `extend`) forces the task type when auto-detection is ambiguous. **Write the prompt to match the type**, otherwise the provider fails the task with `TaskTypeMismatch`.
 
 | Task | Aspect ratio | Duration |
 |---|---|---|
@@ -104,7 +103,7 @@ Start with a 480p preview, then render the selected Draft at 1080p or 4K. Each s
 
 - `recommended_poll_after_ms` is the delay before the first `gen_task_get`; it is `null` for dry runs.
 - A single task and a variations batch return the same shape; check `failed` and each `tasks[].error` (`retryable`, `ambiguous_completion`, `phase`) before resubmitting only the failed indices.
-- `output_format: mov` (both 2.5 variants and regular 2.6) is H.264 4:4:4 with PCM audio for post-production; some players cannot play it.
+- `output_format: mov` (2.5 and 2.6, including Flash) uses H.264 4:4:4 with PCM audio for post-production. Some players cannot play it.
 - Provider video URLs expire in about 24 hours; persist from the poller, see [polling-and-artifacts.md](polling-and-artifacts.md).
 
 ## Seedream

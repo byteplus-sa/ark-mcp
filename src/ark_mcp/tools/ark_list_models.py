@@ -51,7 +51,7 @@ class VideoModelLimits(BaseModel):
 
     availability_note: str | None = Field(
         None,
-        description="Provider rollout caveat or provisional limits. Null does not confirm account access.",
+        description="Provider availability caveat, if any. Null does not confirm account access.",
     )
     resolutions: list[str] = Field(..., description="Accepted resolution values.")
     duration_seconds: tuple[int, int] = Field(
@@ -225,7 +225,7 @@ async def ark_list_models(input: ArkListModelsInput, ctx: Context) -> ArkListMod
 
     Call before generation or understanding tools: their `model` argument accepts only the
     exact `model_id` values listed, and the server validates requests against these limits.
-    Check video.availability_note before submitting a preview model.
+    Discovery describes server configuration. Verify provider access separately.
     `services` shows which optional services are enabled and the setting that enables a
     disabled one.
     """

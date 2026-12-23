@@ -172,7 +172,6 @@ needs no scope.
 
 Models are listed only when their service is enabled. All Seedance models
 share the ModelArk service. Discovery does not verify account entitlement.
-Check `video.availability_note` before using the 2.6 Flash preview.
 `moderation` reports its flag + AK/SK gate, not model coverage, whitelist
 activation or shared-key permission. See [moderation.md](moderation.md).
 
@@ -795,7 +794,7 @@ resubmit the create tool to poll**: each call starts new billed tasks.
   generation or a Draft final.
 - **Regular 2.6** uses `dreamina-seedance-2-6-261215` for 720p, 1080p and 4K.
 - **Flash** uses `dreamina-seedance-2-5-flash-261115` for 2.5 or
-  `dreamina-seedance-2-6-flash-261215` for the 2.6 preview. Empty bindings
+  `dreamina-seedance-2-6-flash-261215` for 2.6. Empty bindings
   add both Flash models and regular 2.6 alongside the selected default.
   [Explicit lists](configuration.md#seedance-26-and-26-flash) must include each desired ID.
 - **The input schema advertises the widest limits; the model's own limits are
@@ -814,12 +813,10 @@ server has configured):
 | Seedance 2.5 | 480p, 720p, 1080p, 4k | 4-30 | 30 / 10 / 10 | Yes (1080p default, 4k optional) | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
 | Seedance 2.5 Flash | 480p, 720p | 4-30 | 10 / 5 / 5 | No | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
 | Seedance 2.6 | 720p, 1080p, 4k | 4-30 | 30 / 10 / 10 | No | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
-| Seedance 2.6 Flash (preview) | 720p, 1080p | 4-30 | 10 / 5 / 5 | No | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
+| Seedance 2.6 Flash | 480p, 720p, 1080p | 4-30 | 10 / 5 / 5 | No | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
 
-**2.6 Flash preview** reflects local validation. Reference counts, audio-only
-input, task hints and format choices use 2.5 Flash limits pending API
-confirmation. Use `dry_run=true` until you confirm provider access.
-Check [model availability](models.md#video-capabilities-videocapabilities).
+**Both 2.6 models default to 720p.** Select `resolution="480p"` on
+2.6 Flash for an ordinary 480p video. Neither 2.6 model supports Draft.
 
 Both 2.6 models and 2.5 Flash use the static 2.5 per-task estimate. Actual
 charges depend on token usage and can vary with resolution and duration.
@@ -853,6 +850,12 @@ charges depend on token usage and can vary with resolution and duration.
 At least one of `prompt`, `images`, `videos`, or `audios` is required (except
 with `draft_task_id`), and `variations > 1` needs `prompt` or
 `variation_prompts`. Text-only input is supported for text-to-video.
+
+**For frame-based generation**, supply exactly one `first_frame` image
+and optionally one `last_frame`. Do not combine frames with reference
+images, videos or audio. Omit `omni_reference_task_type` for frame inputs.
+A bare image URL selects `reference_image`. To specify a frame, pass
+`{"url": "https://cdn.example.com/start.jpg", "role": "first_frame"}`.
 
 Private asset library references (`asset://<asset_id>`, see
 [assets.md](assets.md)) are passed through natively. Refer to them in the
@@ -933,8 +936,9 @@ Single Seedance 2.5 task (default model):
 }
 ```
 
-To preview a 2.6 Flash request, pass this input through `ark_job_submit`.
-For regular 2.6, change `model` to `dreamina-seedance-2-6-261215`.
+To validate a 480p Flash request without generating a video, pass this
+input through `ark_job_submit`. For regular 2.6, change `model` to
+`dreamina-seedance-2-6-261215` and `resolution` to `720p`, `1080p` or `4k`.
 
 ```json
 {
@@ -943,7 +947,7 @@ For regular 2.6, change `model` to `dreamina-seedance-2-6-261215`.
     "input": {
       "model": "dreamina-seedance-2-6-flash-261215",
       "prompt": "A paper boat drifts down a rain-soaked street at dusk",
-      "resolution": "1080p",
+      "resolution": "480p",
       "duration": 8,
       "dry_run": true
     }

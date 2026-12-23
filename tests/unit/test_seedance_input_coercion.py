@@ -76,6 +76,38 @@ class TestSeedanceImageCoercion:
         assert "Expected each image reference" in str(exc_info.value)
 
 
+_FIRST_FRAME = {"url": "https://example.com/start.png", "role": "first_frame"}
+_LAST_FRAME = {"url": "https://example.com/end.png", "role": "last_frame"}
+
+
+class TestSeedanceFrameInputs:
+    @pytest.mark.parametrize(
+        "images",
+        [
+            [_LAST_FRAME],
+            [_FIRST_FRAME, _FIRST_FRAME],
+            [_FIRST_FRAME, _LAST_FRAME, _LAST_FRAME],
+            [_FIRST_FRAME, "https://example.com/ref.png"],
+            [_FIRST_FRAME, {"kind": "url", "url": "https://example.com/other.png"}],
+        ],
+    )
+    def test_invalid_frame_roles(self, images: list[object]) -> None:
+        with pytest.raises(ValidationError, match="first_frame"):
+            SeedanceCreateTaskInput.model_validate({"images": images})
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            {"videos": ["https://example.com/ref.mp4"]},
+            {"audios": ["https://example.com/ref.wav"]},
+            {"omni_reference_task_type": "reference"},
+        ],
+    )
+    def test_frames_cannot_mix_with_omni_references(self, extra: dict[str, object]) -> None:
+        with pytest.raises(ValidationError, match="reference"):
+            SeedanceCreateTaskInput.model_validate({"images": [_FIRST_FRAME, _LAST_FRAME], **extra})
+
+
 class TestSeedanceAudioCoercion:
     """Audio reference accepts a plain URL string or {"url": ...} shorthand."""
 

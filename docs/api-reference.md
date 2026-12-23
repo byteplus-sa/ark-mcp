@@ -329,8 +329,8 @@ no provider calls**.
 `is_default` (used when `model` is omitted), `tool` (the tool that accepts the
 model), and one limits object. `video` includes resolutions,
 `duration_seconds` range, ratios, reference counts, Draft support, task types,
-output formats and a nullable `availability_note`. Check this note for the
-Seedance 2.6 Flash preview, including custom endpoints.
+output formats and a nullable `availability_note`. The note is `null` for
+both 2.6 families, including custom endpoints.
 `image` includes reference count, output formats, batch
 support, sizes, and transparent background. For `kind="audio"`, `audio` lists
 the operations, output formats, reference counts, and maximum variations for
@@ -749,10 +749,8 @@ With empty bindings, the server also includes 2.5 Flash
 and 2.6 Flash (`dreamina-seedance-2-6-flash-261215`). Explicit binding
 lists must include the desired IDs. Discovery does not verify account access.
 
-**2.6 Flash is a preview.** The server checks reference counts, audio-only
-input, task hints and format choices against 2.5 Flash limits. These options
-are unverified for the 2.6 Flash API. Use `dry_run=true` until you confirm
-[API access](models.md#video-capabilities-videocapabilities).
+**Both 2.6 models default to 720p.** Use `resolution="480p"` on 2.6 Flash
+for an ordinary 480p video. Neither 2.6 model supports Draft.
 
 Family limits as shipped (**`ark_list_models(kind='video')` is authoritative**
 for the models configured on a given server):
@@ -765,7 +763,7 @@ for the models configured on a given server):
 | `seedance_2_5` | 480p, 720p, 1080p, 4k | 4-30 | 30 / 10 / 10 | Yes (1080p default, 4k optional) | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
 | `seedance_2_5_flash` | 480p, 720p | 4-30 | 10 / 5 / 5 | No | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
 | `seedance_2_6` | 720p, 1080p, 4k | 4-30 | 30 / 10 / 10 | No | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
-| `seedance_2_6_flash` (preview) | 720p, 1080p | 4-30 | 10 / 5 / 5 | No | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
+| `seedance_2_6_flash` | 480p, 720p, 1080p | 4-30 | 10 / 5 / 5 | No | Yes | `auto`, `reference`, `edit`, `extend` | `mp4`, `mov` |
 
 ### Input
 
@@ -869,7 +867,10 @@ overridden:
 
 Extends `MediaSource` with a `role` field. A bare URL string,
 `"asset://<asset_id>"`, or `{"url": "..."}` is accepted and defaults to
-`role: "reference_image"`.
+`role: "reference_image"`. For frame-based generation, supply exactly one
+`first_frame` and optionally one `last_frame`. The tool rejects duplicate
+frame roles, a lone last frame, or any mix of frames and reference images,
+videos or audio. Omit `omni_reference_task_type` for frame inputs.
 
 | Field | Type | Description |
 |---|---|---|

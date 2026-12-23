@@ -29,7 +29,7 @@
     ]
   },
   "seedance_create_task": {
-    "selection": "Pass an exact configured ID as `model`, or omit it for `SEEDANCE_DEFAULT_MODEL`. With empty bindings, the server adds 2.5 Flash, 2.6 and 2.6 Flash alongside the selected default. For custom IDs, specify the matching family. See [family limits and preview availability](/ark-mcp/models/#video-capabilities-videocapabilities).",
+    "selection": "Pass an exact configured ID as `model`, or omit it for `SEEDANCE_DEFAULT_MODEL`. With empty bindings, the server adds 2.5 Flash, 2.6 and 2.6 Flash alongside the selected default. For custom IDs, specify the matching family. See [family limits](/ark-mcp/models/#video-capabilities-videocapabilities).",
     "models": [
       {
         "name": "Seedance 2.5",
@@ -52,8 +52,8 @@
       {
         "name": "Seedance 2.6 Flash",
         "id": "`dreamina-seedance-2-6-flash-261215`",
-        "availability": "Preview (`seedance_2_6_flash`). Use `dry_run=true` until you confirm API access. Check `video.availability_note`.",
-        "capabilities": "720p/1080p, 4–30 s or auto, no Draft. Local validation follows 2.5 Flash for 10 images / 5 videos / 5 audios, audio-only input, task hints and MP4/MOV. Provider acceptance is unverified."
+        "availability": "Built in when bindings are empty. Use `seedance_2_6_flash` for explicit bindings.",
+        "capabilities": "480p/720p/1080p, 4–30 s or auto, no Draft. Up to 10 images / 5 videos / 5 audios. Supports audio-only input, structured edit/extend and MP4/MOV."
       },
       {
         "name": "Seedance 2.0",

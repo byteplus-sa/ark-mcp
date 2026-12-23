@@ -104,9 +104,9 @@ flowchart LR
 - `SEEDANCE_DEFAULT_MODEL` is Seedance 2.5. Use `resolution="4k"` on that
   model for ordinary generation or a Draft final.
 - **2.6** uses `dreamina-seedance-2-6-261215` at 720p, 1080p or 4K.
-  **2.6 Flash** uses `dreamina-seedance-2-6-flash-261215` at 720p or 1080p.
-  Both accept 4–30 seconds and reject Draft. Flash API access is forthcoming.
-  Check `video.availability_note` and use `dry_run` until access is confirmed.
+  **2.6 Flash** uses `dreamina-seedance-2-6-flash-261215` at 480p, 720p or 1080p.
+  Both default to 720p, accept 4–30 seconds and reject Draft.
+  Discovery and dry runs do not verify account access.
 - **2.5 Flash** uses `dreamina-seedance-2-5-flash-261115` at 480p/720p without Draft.
   Empty bindings add 2.5 Flash and both 2.6 variants alongside the selected
   default. Explicit binding lists control which IDs are available.
@@ -160,6 +160,9 @@ flowchart LR
   The tool reuses the Draft's model, prompt, media, duration, and ratio.
   Leave `variations` at 1. For allowed overrides, see
   [Draft mode](references/tool-reference.md#draft-mode-regular-25-only).
+- For frame inputs, use one `first_frame` and optionally one `last_frame`.
+  Do not combine them with reference images, videos or audio. A bare image
+  URL selects `reference_image`.
 - Video references must be public HTTPS URLs (or `asset://`); use
   `media_upload` for local files.
 - Refer to `asset://` references in prompts as "Image 1", "Video 1" by position.

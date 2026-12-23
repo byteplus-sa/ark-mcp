@@ -75,7 +75,8 @@ class SeedanceCreateTaskInput(BaseModel):
         description=(
             "Reference images (regular 2.5/2.6 up to 30, Flash up to 10). Each entry is a URL "
             'string, "asset://<id>", or {"url", "role"} with role first_frame, last_frame or '
-            "reference_image (default)."
+            "reference_image (default for URL shorthand). Use one first_frame and optionally "
+            "one last_frame without any reference images, videos or audio."
         ),
     )
     videos: list[SeedanceVideoInput] | None = Field(
@@ -101,7 +102,7 @@ class SeedanceCreateTaskInput(BaseModel):
     resolution: Literal["480p", "720p", "1080p", "4k"] | None = Field(
         None,
         description=(
-            "2.6 accepts 720p, 1080p and 4k. 2.6 Flash accepts 720p and 1080p. "
+            "2.6 accepts 720p, 1080p and 4k. 2.6 Flash accepts 480p, 720p and 1080p. "
             "2.5 accepts all four resolutions. 2.5 Flash accepts 480p and 720p. "
             "Draft preview: 480p. Draft final: 1080p (default) or 4k. "
             "Per-model limits: ark_list_models."
@@ -266,6 +267,7 @@ class SeedanceCreateTaskInput(BaseModel):
             ratio=self.ratio,
             duration=self.duration,
             has_videos=bool(self.videos),
+            has_audios=bool(self.audios),
             image_roles=[image.role for image in self.images or []],
         )
         if violations:
@@ -347,9 +349,8 @@ async def seedance_create_task(
     """Create Seedance video tasks, variations, or a free dry-run preview.
 
     Choose model and limits with ark_list_models(kind='video'); invalid requests
-    fail before submission. Regular 2.5 and 2.6 support 4K. 2.6 Flash is a preview
-    with provisional limits. Check video.availability_note and use dry_run until
-    API access is confirmed. Only regular 2.5 supports Draft. Previews are 480p
+    fail before submission. Regular 2.5 and 2.6 support 4K. 2.6 Flash supports
+    480p, 720p and 1080p. Only regular 2.5 supports Draft. Draft previews are 480p
     and finals are 1080p by default or 4K on request. Cost estimates are static.
     Submit via ark_job_submit, then poll task IDs with gen_task_get; never resubmit
     to poll, because each create starts new billed tasks.

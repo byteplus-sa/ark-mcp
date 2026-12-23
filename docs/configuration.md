@@ -97,8 +97,8 @@ must be one of the bound IDs.
 
 | Your configuration | Result after upgrading |
 |---|---|
-| No `SEEDANCE_MODEL_BINDINGS`, no `SEEDANCE_DEFAULT_MODEL` | Regular 2.5 remains the default. The server also binds 2.5 Flash, 2.6 and 2.6 Flash (preview) |
-| `SEEDANCE_DEFAULT_MODEL` set explicitly, bindings empty | The server binds the selected default plus 2.5 Flash, 2.6 and 2.6 Flash (preview), skipping duplicate IDs |
+| No `SEEDANCE_MODEL_BINDINGS`, no `SEEDANCE_DEFAULT_MODEL` | Regular 2.5 remains the default. The server also binds 2.5 Flash, 2.6 and 2.6 Flash |
+| `SEEDANCE_DEFAULT_MODEL` set explicitly, bindings empty | The server binds the selected default plus 2.5 Flash, 2.6 and 2.6 Flash, skipping duplicate IDs |
 | `SEEDANCE_MODEL_BINDINGS` lists only a Seedance 2.0 model and `SEEDANCE_DEFAULT_MODEL` is unset | **Startup fails** because the default model is missing from the configured bindings. |
 
 **Fix** for the failing case: set `SEEDANCE_DEFAULT_MODEL` to the bound 2.0 ID
@@ -124,11 +124,11 @@ include both IDs. For a custom endpoint, use its exact ID and the matching famil
 | Model | Built-in ID | Family | Resolutions |
 |---|---|---|---|
 | Seedance 2.6 | `dreamina-seedance-2-6-261215` | `seedance_2_6` | 720p, 1080p, 4K |
-| Seedance 2.6 Flash (preview) | `dreamina-seedance-2-6-flash-261215` | `seedance_2_6_flash` | 720p, 1080p |
+| Seedance 2.6 Flash | `dreamina-seedance-2-6-flash-261215` | `seedance_2_6_flash` | 480p, 720p, 1080p |
 
-Both accept 4–30 seconds or `-1` for automatic duration. Only regular 2.5
-supports Draft mode. **Use `dry_run=true` for 2.6 Flash until you confirm
-API access.** See the [preview limits](models.md#video-capabilities-videocapabilities).
+Both models default to 720p and accept 4–30 seconds or `-1` for automatic
+duration. Only regular 2.5 supports Draft mode. Verify account access
+separately from discovery and dry runs. See the [family limits](models.md#video-capabilities-videocapabilities).
 
 A non-empty `SEEDANCE_MODEL_BINDINGS` replaces the automatic list. For
 example, to keep regular 2.5 as the default and expose just the two 2.6
