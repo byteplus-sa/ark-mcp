@@ -121,7 +121,7 @@ class SeedSpeechAsrHttpGateway(SpeechHttpGateway):
             },
         )
         if response.status_code >= 400:
-            raise self.normalize_error(response, "query")
+            raise self.normalize_error(response, "query", side_effect=False)
         api_status = self._status(response)
         if api_status is None:
             raise self._status_error(

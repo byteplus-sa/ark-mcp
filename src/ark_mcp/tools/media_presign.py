@@ -132,10 +132,10 @@ async def media_presign(input: MediaPresignInput, ctx: Context) -> MediaPresignO
                 except ValueError as exc:
                     invalid[key] = str(exc)
 
-            # Retain the single-key protocol for custom stores. A batch failure
+            # Keep per-key policy checks for custom stores and subclasses. A batch failure
             # falls back to per-key checks so unrelated items can still succeed.
             allowed = None
-            if isinstance(store, SQLiteObjectKeyOwnershipStore) and len(keys) > 1:
+            if type(store) is SQLiteObjectKeyOwnershipStore and len(keys) > 1:
                 try:
                     allowed = await store.owned_keys(keys - invalid.keys(), principal)
                 except Exception as exc:

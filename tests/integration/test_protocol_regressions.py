@@ -77,10 +77,11 @@ async def test_retry_cannot_erase_paid_answer(
         await ledger.close()
 
 
+@pytest.mark.parametrize("status", [429, 503])
 @pytest.mark.parametrize("failures", [1, 2])
 @respx.mock
 async def test_asr_retries_only_the_poll(
-    failures: int, fake_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
+    status: int, failures: int, fake_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """5bd0821. Poll failures must not restart a billable submit or reset its sequence."""
     settings = get_settings()
@@ -90,7 +91,7 @@ async def test_asr_retries_only_the_poll(
     query = respx.post(endpoint + "/query")
     query.side_effect = [
         *[
-            httpx.Response(429, headers={"Retry-After": "0"}, json={"code": "429"})
+            httpx.Response(status, headers={"Retry-After": "0"}, json={"code": str(status)})
             for _ in range(failures)
         ],
         httpx.Response(

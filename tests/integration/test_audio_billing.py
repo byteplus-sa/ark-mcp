@@ -247,6 +247,8 @@ async def test_asr_uses_reported_milliseconds_or_retains_estimate(
     "submit_status,query_status,api_status,uncertain",
     [
         (400, None, None, False),
+        (503, None, None, True),
+        (200, 503, None, True),
         (200, None, "45000151", False),
         (200, None, "malformed-header", True),
         (200, 200, "20000003", False),
@@ -272,12 +274,16 @@ async def test_asr_retains_estimate_only_for_unresolved_submissions(
         submit_status, headers={} if query_status else headers, json={}
     )
     if query_status:
-        respx.post(f"{_SPEECH}/auc/bigmodel/query").respond(query_status, headers=headers, json={})
+        query = respx.post(f"{_SPEECH}/auc/bigmodel/query").respond(
+            query_status, headers={**headers, "Retry-After": "0"}, json={}
+        )
     result = await speech_to_text(
         SpeechToTextInput(audio=AsrAudioInput(audio_data="YQ==", audio_format="wav")), fake_ctx
     )
     assert isinstance(result, ToolResult) and result.is_error
     assert submit.call_count == 1
+    if query_status:
+        assert query.call_count == (3 if query_status == 503 else 1)
     assert "malformed-header" not in str(result.content)
     if uncertain:
         assert "ambiguous_completion=True" in str(result.content)

@@ -43,8 +43,10 @@ class SpeechHttpGateway(ApiKeyGateway):
     extract_log_id = extract_request_id
 
     @classmethod
-    def normalize_error(cls, response: httpx.Response, operation: str) -> ProviderError:
-        """Normalize an error HTTP response into a ``ProviderError``."""
+    def normalize_error(
+        cls, response: httpx.Response, operation: str, *, side_effect: bool = True
+    ) -> ProviderError:
+        """Treat 5xx as ambiguous unless the caller explicitly identifies a read."""
         log_id = cls.extract_log_id(response)
         status = response.status_code
 
@@ -61,7 +63,7 @@ class SpeechHttpGateway(ApiKeyGateway):
             message=message or f"Seed Speech returned HTTP {status}.",
             request_id=log_id,
             retryable=retryable,
-            ambiguous_completion=status >= 500,
+            ambiguous_completion=side_effect and status >= 500,
             retry_after_seconds=parse_retry_after(retry_after),
         )
         log_error(

@@ -6,11 +6,14 @@ with the object-storage gateway mocked via ``patch``.
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from ark_mcp.domain.errors import NormalizedProviderError, ProviderError
+from ark_mcp.runtime import SQLiteObjectKeyOwnershipStore, get_runtime
+from ark_mcp.security.auth_context import AuthContext
 from ark_mcp.tools.media_presign import (
     MediaPresignInput,
     MediaPresignOutput,
@@ -162,11 +165,39 @@ class TestMediaPresignBatchPartialFailure:
 
 
 class TestMediaPresignBatchOwnership:
+    async def test_custom_policy_is_enforced_for_every_key_in_a_batch(
+        self, fake_ctx: FakeContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class RestrictedStore(SQLiteObjectKeyOwnershipStore):
+            async def require_owner(self, object_key: str, owner: AuthContext) -> None:
+                if object_key == _VALID_KEY:
+                    raise PermissionError("Access revoked.")
+                await super().require_owner(object_key, owner)
+
+        owner = AuthContext(principal_id="alice", tenant_id="tenant-a", transport="http")
+        store = RestrictedStore(tmp_path / "objects.sqlite3")
+        gateway = _mock_gateway(["https://s3.example.com/new"] * 3)
+        try:
+            for key in (_VALID_KEY, _VALID_KEY_2):
+                await store.record(key, owner)
+            with monkeypatch.context() as mp:
+                mp.setattr(get_runtime(fake_ctx), "object_key_ownership_store", store)
+                mp.setattr("ark_mcp.tools.media_presign.get_principal", lambda _: owner)
+                mp.setattr(
+                    "ark_mcp.tools.media_presign.make_object_storage_gateway", lambda _: gateway
+                )
+                result = await media_presign(
+                    MediaPresignInput(object_keys=[_VALID_KEY, _VALID_KEY_2, _VALID_KEY]), fake_ctx
+                )
+            assert [item.code for item in result.items] == ["NOT_OWNED", None, "NOT_OWNED"]
+            assert [item.url is not None for item in result.items] == [False, True, False]
+            gateway.presign_get.assert_awaited_once_with(key=_VALID_KEY_2)
+        finally:
+            await store.close()
+
     async def test_unknown_key_rejected_for_remote_principal(
         self, test_env: None, fake_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from ark_mcp.security.auth_context import AuthContext
-
         monkeypatch.setattr(
             "ark_mcp.tools.media_presign.get_principal",
             lambda _ctx: AuthContext(principal_id="alice", tenant_id="tenant-a", transport="http"),
