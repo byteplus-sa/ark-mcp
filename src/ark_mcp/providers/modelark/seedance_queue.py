@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from ark_mcp.domain.models import SeedanceQueueInfo
+from ark_mcp.providers.modelark.schemas import parse_provider_time
 
 if TYPE_CHECKING:
     from ark_mcp.providers.modelark.schemas import GenerationTaskResponse
@@ -18,21 +19,6 @@ if TYPE_CHECKING:
 DEFAULT_EXECUTION_EXPIRES_AFTER_SECONDS = 172_800  # 48 hours
 
 _ACTIVE_STATUSES = frozenset({"queued", "running"})
-
-
-def _parse(raw: int | float | str | None) -> datetime | None:
-    if raw is None or raw == "":
-        return None
-    if isinstance(raw, (int, float)):
-        return datetime.fromtimestamp(raw, tz=UTC)
-    try:
-        parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-    except ValueError:
-        try:
-            return datetime.fromtimestamp(float(raw), tz=UTC)
-        except ValueError:
-            return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 def _minutes(seconds: int) -> str:
@@ -50,8 +36,8 @@ def queue_info(
     if task.status not in _ACTIVE_STATUSES:
         return None
     current = now or datetime.now(UTC)
-    created = _parse(task.created_at)
-    updated = _parse(task.updated_at)
+    created = parse_provider_time(task.created_at)
+    updated = parse_provider_time(task.updated_at)
     tier = task.service_tier
 
     queued_seconds: int | None = None
@@ -68,8 +54,14 @@ def queue_info(
     estimated = expires_after is None
     expires_at: str | None = None
     if created is not None:
-        seconds = expires_after or DEFAULT_EXECUTION_EXPIRES_AFTER_SECONDS
-        expires_at = (created + timedelta(seconds=seconds)).isoformat()
+        seconds = (
+            DEFAULT_EXECUTION_EXPIRES_AFTER_SECONDS if expires_after is None else expires_after
+        )
+        try:
+            expires_at = (created + timedelta(seconds=seconds)).isoformat()
+        except OverflowError:
+            # Bad expiry metadata must not hide the task's actual status.
+            expires_at = None
 
     parts: list[str] = []
     if task.status == "queued" and queued_seconds is not None:

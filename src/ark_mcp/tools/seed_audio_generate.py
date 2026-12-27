@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Literal, cast
 from uuid import uuid4
 
 from fastmcp import Context
@@ -18,7 +18,6 @@ from pydantic import (
     model_validator,
 )
 
-from ark_mcp.artifacts.store import ArtifactPersistenceError
 from ark_mcp.config.env import get_settings
 from ark_mcp.config.model_capabilities import (
     SEED_AUDIO_1_0_MAX_VARIATIONS,
@@ -32,10 +31,15 @@ from ark_mcp.domain.media import AudioReference, ReferenceImageInput
 from ark_mcp.domain.models import Subtitle, VariationError, VariationResult, VariationSummary
 from ark_mcp.observability.logger import info as log_info
 from ark_mcp.providers.retry import call_with_retry
+from ark_mcp.providers.seed_speech.schemas import (
+    SeedAudioProviderRequest,
+    SeedAudioProviderResponse,
+)
 from ark_mcp.providers.seed_speech.seed_audio import SeedAudioService
 from ark_mcp.runtime import billed_provider_slot, get_principal, get_runtime
 from ark_mcp.tools._asset_shared import resolve_asset_references
-from ark_mcp.tools._cost import DEFAULT_MAX_CONCURRENT, estimate_cost, log_cost_estimate
+from ark_mcp.tools._catalog import tool_annotations
+from ark_mcp.tools._cost import estimate_cost, log_cost_estimate, seed_audio_cost
 from ark_mcp.tools._errors import provider_error_result
 from ark_mcp.tools._local_export import (
     local_export,
@@ -48,10 +52,10 @@ from ark_mcp.tools._local_export import (
 from ark_mcp.tools._parallel import (
     VariationProgress,
     resolve_prompts,
-    run_variation_batch,
+    run_provider_variations,
     variation_batch_deadline,
 )
-from ark_mcp.tools._persistence import persist_base64, persistence_variation_error, provider_url_ref
+from ark_mcp.tools._persistence import persist_base64, provider_url_ref
 from ark_mcp.tools._seed_audio_1_5 import (
     MODELARK_AUDIO_REFERENCES,
     SeedAudioModelArkImage,
@@ -130,12 +134,16 @@ class SeedAudioGenerateInput(SeedAudioModelArkInput):
         description=(
             "Reference audio for voice timbre or scene control. Up to 3 for 1.0 or up to 6 "
             "HTTPS or Base64 WAV/MP3 references for 1.5 (2-30 seconds, up to 15 MiB each). "
+            "Asset URIs require 1.0 with asset resolution enabled. "
             "Mutually exclusive with image_reference."
         ),
     )
     image_reference: ReferenceImageInput | None = Field(
         None,
-        description="Reference image for visual-guided audio generation. Mutually exclusive with audio_references.",
+        description=(
+            "Image for visual-guided generation. Asset URIs require 1.0 with asset resolution "
+            "enabled. Mutually exclusive with audio_references and reference_video."
+        ),
     )
     output: AudioOutputOptions | None = Field(
         None, description="Optional output format, sample rate, and rate controls."
@@ -270,8 +278,8 @@ class SeedAudioGenerateOutput(SeedAudioModelArkOutput):
     billing_duration_seconds: float | None = Field(
         None,
         description=(
-            "Billing-relevant audio duration in seconds (may differ from actual duration); null "
-            "when variations > 1."
+            "Billed seconds, which may differ from playback. Null for multiple variations "
+            "or when Seed Audio 1.5 omits the duration or returns an invalid value."
         ),
     )
     artifact: ArtifactRef | None = Field(
@@ -372,55 +380,33 @@ async def seed_audio_generate(
         product="Seed Audio",
         expected_type="Image",
     )
-    image_ref_data = image_refs[0] if image_refs else None
+    prompts = resolve_prompts(input.text_prompt, input.variation_prompts, input.variations)
+    if input.variations == 1:
+        await ctx.report_progress(progress=30, total=100)
+    references = SeedAudioService.build_references(
+        audio_refs=audio_refs_data, image_ref=image_refs[0] if image_refs else None
+    )
+    request = SeedAudioService.build_request(
+        text_prompt=prompts[0],
+        references=references or None,
+        audio_config=input.output.model_dump(exclude_none=True) if input.output else None,
+        watermark=input.watermark.model_dump(exclude_none=True) if input.watermark else None,
+    )
 
     if input.variations > 1:
-        summary = await _generate_variations(input, ctx, audio_refs_data, image_ref_data)
+        summary = await _generate_variations(input, ctx, request, prompts)
         await ctx.report_progress(progress=100, total=100)
         return SeedAudioGenerateOutput(summary=summary)
 
-    text_prompt = resolve_prompts(input.text_prompt, input.variation_prompts, input.variations)[0]
-    service = SeedAudioService()
-    await ctx.report_progress(progress=30, total=100)
-
-    references = SeedAudioService.build_references(
-        audio_refs=audio_refs_data,
-        image_ref=image_ref_data,
-    )
-
-    audio_config_dict = None
-    if input.output:
-        audio_config_dict = input.output.model_dump(exclude_none=True)
-
-    watermark_dict = None
-    if input.watermark:
-        watermark_dict = input.watermark.model_dump(exclude_none=True)
-
-    request = SeedAudioService.build_request(
-        text_prompt=text_prompt,
-        references=references if references else None,
-        audio_config=audio_config_dict,
-        watermark=watermark_dict,
-    )
-
     await ctx.report_progress(progress=50, total=100)
-
-    duration_hint = _parse_duration_hint(text_prompt, default=15.0)
     estimated_cost = log_cost_estimate(
-        product="audio", variations=1, duration_seconds=duration_hint
+        product="audio", variations=1, duration_seconds=_parse_duration_hint(request.text_prompt)
     )
-    client_request_id = str(uuid4())
-
+    service = SeedAudioService()
     try:
-        async with billed_provider_slot(
-            ctx,
-            provider="seed-speech",
-            product="audio",
-            estimated_cost_usd=estimated_cost,
-        ):
-            response, log_id = await call_with_retry(
-                lambda: service.generate(request, request_id=client_request_id)
-            )
+        response, client_request_id, log_id = await _submit_audio(
+            ctx, service, request, estimated_cost
+        )
     except ProviderError as exc:
         await context_log(ctx, "error", f"Seed Audio generation failed: {exc.message}")
         return provider_error_result(exc)
@@ -429,37 +415,8 @@ async def seed_audio_generate(
 
     await ctx.report_progress(progress=80, total=100)
 
-    # Persist the audio output.
-    artifact: ArtifactRef
-    source_url: str | None = None
-    provider_expiry: str | None = (
-        (datetime.now(UTC) + timedelta(hours=2)).isoformat() if response.url else None
-    )
-
-    if input.persist and response.audio:
-        store = get_runtime(ctx).artifact_store
-        artifact = await persist_base64(
-            store,
-            provider_url=response.url,
-            data=response.audio,
-            media_type=MediaType.AUDIO,
-            mime_type="audio/wav",
-            source_expires_at=provider_expiry,
-            auth=get_principal(ctx),
-        )
-        source_url = response.url
-    elif response.url:
-        expiry = (datetime.now(UTC) + timedelta(hours=2)).isoformat()
-        artifact = ArtifactRef(
-            id="provider-url",
-            uri=response.url,
-            media_type=MediaType.AUDIO,
-            mime_type="audio/wav",
-            created_at=datetime.now(UTC).isoformat(),
-            source_expires_at=expiry,
-        )
-        source_url = response.url
-    else:
+    artifact = await _deliver_audio(ctx, response, input)
+    if artifact is None:
         raise ValueError("Provider returned neither Base64 audio nor URL.")
 
     await ctx.report_progress(progress=100, total=100)
@@ -477,130 +434,111 @@ async def seed_audio_generate(
         subtitle=SeedAudioService.extract_subtitle(response),
         request_id=client_request_id,
         provider_log_id=log_id,
-        source_url=source_url,
+        source_url=response.url,
     )
+
+
+async def _submit_audio(
+    ctx: Context,
+    service: SeedAudioService,
+    request: SeedAudioProviderRequest,
+    estimated_cost: float,
+    progress: VariationProgress | None = None,
+) -> tuple[SeedAudioProviderResponse, str, str | None]:
+    """Keep the request ID stable across retries of a single billed call."""
+    request_id = str(uuid4())
+    async with billed_provider_slot(
+        ctx, provider="seed-speech", product="audio", estimated_cost_usd=estimated_cost
+    ) as record_cost:
+        if progress is not None:
+            progress.phase = "generating"
+        response, log_id = await call_with_retry(
+            lambda: service.generate(request, request_id=request_id)
+        )
+        # Only original_duration is billable. Missing usage retains the admission estimate.
+        seconds = response.original_duration
+        if seconds is not None and 0 < seconds <= _MAX_MODEL_DURATION:
+            record_cost(seed_audio_cost(seconds))
+    return response, request_id, log_id
+
+
+async def _deliver_audio(
+    ctx: Context, response: SeedAudioProviderResponse, request: SeedAudioGenerateInput
+) -> ArtifactRef | None:
+    # Seed Speech does not echo the encoding. Use the requested format or its WAV default.
+    fmt = request.output.format if request.output else None
+    mime_type = "audio/mpeg" if fmt == "mp3" else f"audio/{fmt or 'wav'}"
+    expiry = (datetime.now(UTC) + timedelta(hours=2)).isoformat() if response.url else None
+    if request.persist and response.audio:
+        return await persist_base64(
+            get_runtime(ctx).artifact_store,
+            provider_url=response.url,
+            data=response.audio,
+            media_type=MediaType.AUDIO,
+            mime_type=mime_type,
+            source_expires_at=expiry,
+            auth=get_principal(ctx),
+        )
+    if response.url:
+        return provider_url_ref(
+            url=response.url,
+            media_type=MediaType.AUDIO,
+            mime_type=mime_type,
+            source_expires_at=expiry,
+        )
+    return None
 
 
 async def _generate_variations(
     input: SeedAudioGenerateInput,
     ctx: Context,
-    audio_refs_data: list[dict[str, Any]] | None,
-    image_ref_data: dict[str, Any] | None,
+    template: SeedAudioProviderRequest,
+    prompts: list[str],
 ) -> VariationSummary:
-    log_cost_estimate(product="audio", variations=input.variations, duration_seconds=15.0)
-    prompts = resolve_prompts(input.text_prompt, input.variation_prompts, input.variations)
-    store = get_runtime(ctx).artifact_store
-    owner = get_principal(ctx)
-    audio_config_dict: dict[str, Any] | None = (
-        input.output.model_dump(exclude_none=True) if input.output else None
-    )
-    watermark_dict: dict[str, Any] | None = (
-        input.watermark.model_dump(exclude_none=True) if input.watermark else None
+    # Each variation reserves its own cent-rounded estimate, just like a single call.
+    estimates = [
+        estimate_cost(product="audio", variations=1, duration_seconds=_parse_duration_hint(prompt))
+        for prompt in prompts
+    ]
+    log_info(
+        "cost_estimate",
+        product="audio",
+        variations=input.variations,
+        estimated_cost_usd=round(sum(estimates), 2),
+        price_source="builtin",
     )
     service = SeedAudioService()
 
-    async def _generate_single(idx: int, progress: VariationProgress) -> VariationResult:
-        try:
-            client_request_id = str(uuid4())
-            references = SeedAudioService.build_references(
-                audio_refs=audio_refs_data,
-                image_ref=image_ref_data,
-            )
-
-            request = SeedAudioService.build_request(
-                text_prompt=prompts[idx],
-                references=references if references else None,
-                audio_config=audio_config_dict,
-                watermark=watermark_dict,
-            )
-
-            async with billed_provider_slot(
-                ctx,
-                provider="seed-speech",
-                product="audio",
-                estimated_cost_usd=estimate_cost(
-                    product="audio", variations=1, duration_seconds=15.0
-                ),
-            ):
-                progress.phase = "generating"
-                response, log_id = await call_with_retry(
-                    lambda: service.generate(request, request_id=client_request_id)
-                )
-
-            artifact: ArtifactRef | None = None
-            source_expiry = (datetime.now(UTC) + timedelta(hours=2)).isoformat()
-
-            if input.persist and response.audio:
-                progress.phase = "persisting"
-                artifact = await persist_base64(
-                    store,
-                    data=response.audio,
-                    media_type=MediaType.AUDIO,
-                    mime_type="audio/wav",
-                    source_expires_at=source_expiry,
-                    auth=owner,
-                    provider_url=response.url,
-                )
-            elif response.url:
-                artifact = provider_url_ref(
-                    url=response.url,
-                    media_type=MediaType.AUDIO,
-                    mime_type="audio/wav",
-                    source_expires_at=source_expiry,
-                )
-
-            return VariationResult(
-                index=idx,
-                artifact=artifact,
-                request_id=client_request_id,
-                provider_log_id=log_id,
-            )
-        except ProviderError as exc:
-            return VariationResult(
-                index=idx,
-                error=VariationError(
-                    code=exc.code or "PROVIDER_ERROR",
-                    message=exc.message,
-                    request_id=exc.request_id,
-                    retryable=exc.retryable,
-                    ambiguous_completion=bool(exc.ambiguous_completion),
-                ),
-                request_id=exc.request_id,
-            )
-        except ArtifactPersistenceError as exc:
-            return VariationResult(index=idx, error=persistence_variation_error(exc))
-        except Exception as exc:
-            return VariationResult(
-                index=idx,
-                error=VariationError(code="UNEXPECTED_ERROR", message=str(exc)),
-            )
-
-    try:
-        summary = await run_variation_batch(
-            count=input.variations,
-            factory=_generate_single,
-            batch_deadline=variation_batch_deadline(
-                input.variations, get_settings(), persists=True
-            ),
-            max_concurrent=DEFAULT_MAX_CONCURRENT,
+    async def generate_one(index: int, progress: VariationProgress) -> VariationResult:
+        request = template.model_copy(update={"text_prompt": prompts[index]})
+        response, request_id, log_id = await _submit_audio(
+            ctx, service, request, estimates[index], progress
         )
-    finally:
-        await service.close()
+        progress.phase = "persisting"
+        artifact = await _deliver_audio(ctx, response, input)
+        error = None
+        if artifact is None:
+            error = VariationError(
+                code="NO_DELIVERABLE_OUTPUT",
+                message="Provider returned no deliverable audio with these persistence settings.",
+                request_id=request_id,
+                phase="persisting",
+            )
+        return VariationResult(
+            index=index,
+            artifact=artifact,
+            request_id=request_id,
+            provider_log_id=log_id,
+            error=error,
+        )
 
-    log_info(
-        "seed_audio_variations_complete",
-        total=summary.total,
-        succeeded=summary.succeeded,
-        failed=summary.failed,
+    return await run_provider_variations(
+        input.variations,
+        generate_one,
+        product="seed_audio",
+        close=service.close,
+        batch_deadline=variation_batch_deadline(input.variations, get_settings()),
     )
 
-    return summary
 
-
-# Tool annotation constants — camelCase per MCP specification.
-TOOL_ANNOTATIONS = {
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": False,
-    "openWorldHint": True,
-}
+TOOL_ANNOTATIONS = tool_annotations()

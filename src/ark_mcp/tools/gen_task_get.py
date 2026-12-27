@@ -8,6 +8,7 @@ and succeeded Seedance entries without the video URL.
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 
 from fastmcp import Context
 from fastmcp.tools import ToolResult
@@ -21,7 +22,8 @@ from ark_mcp.observability.logger import info as log_info
 from ark_mcp.providers.modelark.generation_tasks import GenerationTaskService
 from ark_mcp.providers.modelark.schemas import GenerationTaskResponse
 from ark_mcp.providers.retry import call_with_retry
-from ark_mcp.runtime import get_principal, get_runtime
+from ark_mcp.runtime import SQLiteTaskOwnershipStore, VideoUsage, get_principal, get_runtime
+from ark_mcp.tools._catalog import tool_annotations
 from ark_mcp.tools._errors import provider_error_result
 from ark_mcp.tools._generation_tasks_shared import (
     RECOMMENDED_POLL_AFTER_MS,
@@ -80,12 +82,7 @@ class GenTaskGetOutput(BaseModel):
     )
 
 
-TOOL_ANNOTATIONS = {
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": False,
-}
+TOOL_ANNOTATIONS = tool_annotations(idempotent=True, open_world=False)
 
 
 async def gen_task_get(input: GenTaskGetInput, ctx: Context) -> GenTaskGetOutput | ToolResult:
@@ -115,10 +112,20 @@ async def gen_task_get(input: GenTaskGetInput, ctx: Context) -> GenTaskGetOutput
     task_ids = list(dict.fromkeys(input.task_ids))
     await context_log(ctx, "info", f"Checking {len(task_ids)} generation tasks")
     errors: list[GenTaskLookupError] = []
+    store = runtime.ownership_store
+    allowed = None
+    # Custom stores and subclasses can define their own per-ID authorization.
+    if type(store) is SQLiteTaskOwnershipStore and len(task_ids) > 1:
+        # An unencodable ID must still be reported individually.
+        with suppress(ValueError):
+            allowed = await store.owned_task_ids("modelark", task_ids, owner)
     owned: list[str] = []
     for task_id in task_ids:
         try:
-            await runtime.ownership_store.require_owner("modelark", task_id, owner)
+            if allowed is None:
+                await store.require_owner("modelark", task_id, owner)
+            elif task_id not in allowed:
+                raise PermissionError(SQLiteTaskOwnershipStore.NOT_OWNED)
         except (PermissionError, LookupError, ValueError) as exc:
             errors.append(GenTaskLookupError(task_id=task_id, code="NOT_OWNED", message=str(exc)))
         else:
@@ -131,7 +138,10 @@ async def gen_task_get(input: GenTaskGetInput, ctx: Context) -> GenTaskGetOutput
         return provider_error_result(exc)
 
     registry = get_capability_registry()
-    tasks: list[GenTask] = []
+    # Settle the whole verified batch before a download, export or output
+    # conversion can fail or be cancelled partway through delivery.
+    verified: list[tuple[GenerationTaskResponse, str]] = []
+    usage: list[VideoUsage] = []
     for task_id in owned:
         task = found.get(task_id)
         if task is None:
@@ -146,13 +156,21 @@ async def gen_task_get(input: GenTaskGetInput, ctx: Context) -> GenTaskGetOutput
                 )
             )
             continue
+        verified.append((task, caps.family.value))
+        if (tokens := _billable_tokens(task)) is not None:
+            usage.append(VideoUsage(task_id, task.model, tokens, _resolution(task)))
+    if usage:
+        await runtime.budget_ledger.reconcile_videos(owner, usage)
+
+    tasks: list[GenTask] = []
+    for task, family in verified:
         persisted = None
         if input.persist_output and task.status == "succeeded":
             persisted = await persist_task_outputs(runtime, owner, task)
             for role, ref in persisted.items():
                 persisted[role] = await export_ref(runtime.artifact_store, ref, target, auth=owner)
         outputs = build_outputs(task, persisted)
-        tasks.append(build_gen_task(task, family=caps.family.value, outputs=outputs))
+        tasks.append(build_gen_task(task, family=family, outputs=outputs))
 
     active = sum(1 for task in tasks if task.status not in TERMINAL_STATUSES)
     log_info("generation_tasks_retrieved", requested=len(task_ids), found=len(tasks), active=active)
@@ -163,6 +181,42 @@ async def gen_task_get(input: GenTaskGetInput, ctx: Context) -> GenTaskGetOutput
         active_tasks=active,
         recommended_poll_after_ms=RECOMMENDED_POLL_AFTER_MS if active else None,
     )
+
+
+def _billable_tokens(task: GenerationTaskResponse) -> int | None:
+    if task.status != "succeeded" or task.error is not None or task.usage is None:
+        return None
+    return task.usage.billable_tokens
+
+
+def _resolution(task: GenerationTaskResponse) -> str | None:
+    return (
+        task.resolution if task.resolution is not None else (task.content or {}).get("resolution")
+    )
+
+
+def _with_list_usage(
+    detail: GenerationTaskResponse, listed: GenerationTaskResponse | None
+) -> GenerationTaskResponse:
+    """A URL refetch can omit usage. Never override a reported or malformed count."""
+    if (
+        listed is None
+        or "usage" in detail.model_fields_set
+        or detail.id != listed.id
+        or not listed.model
+        or detail.model != listed.model
+        or detail.status != "succeeded"
+        or detail.error is not None
+        or _billable_tokens(listed) is None
+    ):
+        return detail
+    fields: dict[str, object] = {"usage": listed.usage}
+    # Preserve the list's resolution for the ledger's check against submission.
+    if (resolution := _resolution(listed)) is not None:
+        if not isinstance(resolution, str) or _resolution(detail) not in (None, resolution):
+            return detail
+        fields["resolution"] = resolution
+    return detail.model_copy(update=fields)
 
 
 async def _fetch_tasks(
@@ -217,7 +271,7 @@ async def _fetch_tasks(
                     GenTaskLookupError(task_id=task_id, code=code, message=outcome.message)
                 )
             else:
-                found[task_id] = outcome
+                found[task_id] = _with_list_usage(outcome, found.get(task_id))
     finally:
         await service.close()
     return found

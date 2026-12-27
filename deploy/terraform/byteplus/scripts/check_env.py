@@ -101,19 +101,21 @@ def validate_environment(values: dict[str, str]) -> None:
         "RATE_LIMIT_BURST",
         "PROVIDER_MAX_CONCURRENCY",
         "PRINCIPAL_MAX_CONCURRENCY",
+        "ARTIFACT_TTL_SECONDS",
     ):
+        raw = values.get(key, "").strip()
+        if key == "ARTIFACT_TTL_SECONDS" and not values.get(key):
+            continue  # The runtime supplies the default when no TTL is configured.
         try:
-            number = float(values.get(key, ""))
+            number = float(raw)
         except ValueError:
             raise ValueError(f"{key} must be positive.") from None
-        if (
-            not math.isfinite(number)
-            or number <= 0
-            or (key != "DAILY_BUDGET_USD" and not number.is_integer())
-        ):
-            raise ValueError(
-                f"{key} must be positive; request and concurrency limits must be integers."
-            )
+        if not raw.isascii() or not math.isfinite(number) or number <= 0:
+            raise ValueError(f"{key} must be positive.")
+        # Check the literal too. Float conversion can round away a fractional
+        # part and accepts exponents that the server's integer fields reject.
+        if key != "DAILY_BUDGET_USD" and not re.fullmatch(r"\+?[0-9](?:_?[0-9])*(?:\.0+)?", raw):
+            raise ValueError(f"{key} must be a positive integer.")
     if not any(values.get(key) for key in PRODUCT_KEYS):
         raise ValueError("Configure at least one BytePlus product API key.")
 

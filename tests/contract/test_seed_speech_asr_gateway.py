@@ -68,10 +68,14 @@ def _asr_result_body() -> dict[str, Any]:
 class TestSeedSpeechAsrGatewaySubmit:
     """Tests for submit request shape and response handling."""
 
+    @pytest.mark.parametrize("status", [None, "20000000"])
     @respx.mock
-    async def test_submit_success(self, gateway: SeedSpeechAsrHttpGateway) -> None:
+    async def test_submit_success(
+        self, gateway: SeedSpeechAsrHttpGateway, status: str | None
+    ) -> None:
+        headers = {"X-Api-Status-Code": status} if status else {}
         route = respx.post(f"{ASR_BASE}/api/v3/auc/bigmodel/submit").mock(
-            return_value=httpx.Response(200, json={})
+            return_value=httpx.Response(200, json={}, headers=headers)
         )
         task_id = await gateway.submit(
             audio_data="aGVsbG8=",
@@ -87,6 +91,23 @@ class TestSeedSpeechAsrGatewaySubmit:
         assert request.headers["X-Api-Resource-Id"] == "volc.seedasr.auc"
         assert request.headers["X-Api-Request-Id"] == "req-001"
         assert request.headers["X-Api-Sequence"] == "-1"
+
+    @pytest.mark.parametrize("status", ["45000151", "20000001", "20000002"])
+    @respx.mock
+    async def test_submit_rejects_explicit_failure_before_polling(
+        self, gateway: SeedSpeechAsrHttpGateway, status: str
+    ) -> None:
+        submit = respx.post(f"{ASR_BASE}/api/v3/auc/bigmodel/submit").respond(
+            200, headers={"x-api-status-code": status, "X-Tt-Logid": "log-rejection"}, json={}
+        )
+        with pytest.raises(ProviderError) as failure:
+            await SeedSpeechAsrService(gateway=gateway).transcribe(
+                audio_bytes=b"audio", request_id="test", poll_interval=0
+            )
+        assert submit.call_count == len(respx.calls) == 1
+        assert failure.value.operation == "submit" and failure.value.code == status
+        assert failure.value.request_id == "log-rejection"
+        assert not failure.value.retryable
 
     @respx.mock
     async def test_submit_with_url(self, gateway: SeedSpeechAsrHttpGateway) -> None:

@@ -46,6 +46,7 @@ These tools serve configured Seedance models and require `BYTEPLUS_MODELARK_API_
 ### `gen_task_get`
 
 - **Batch every ID you are waiting on into one call** (1-50, duplicates ignored). Results come back in request order.
+- **Budget updates use `gen_task_get`.** The first successful poll with valid completion usage and a saved rate updates the reservation even with `persist_output=false`. Listing tasks alone leaves the estimate unchanged. See [video pricing](tool-reference.md#video-pricing).
 - **Per-ID problems never fail the call.** They land in `errors`: `NOT_OWNED` (task created by another principal, or never created through this server), `NOT_FOUND` (the provider has no such task or its model ID has no Seedance binding on this server), or a provider code. Check `errors` as well as each task's own `error`.
 - **Statuses:** `queued`, `running`, `succeeded`, `failed`, `cancelled`, `expired`; `unknown` for an unrecognised provider value. Terminal means `succeeded`, `failed`, `cancelled` or `expired`.
 - **Stop polling when `all_terminal` is true.** Otherwise wait `recommended_poll_after_ms` (5000) between calls.
@@ -77,9 +78,12 @@ A mode that does not fit `expected_status` (cancel with `succeeded`, delete with
 
 ## OmniHuman: `omnihuman_get_task`, `omnihuman_cancel_task`
 
+- If `persistence="failed"`, check `persistence_issue`. For a retryable
+  failure run the same poll again in the background with `persist_output=true`.
+  This preserves the Vision-specific host checks.
 - **Statuses:** `queued`, `running`, `succeeded`, `failed`, `canceled` (single l), `expired` (the provider dropped the task; resubmit), `not_found` (unknown, or older than 12 h; the provider keeps tasks 12 h).
 - **Poll about every 10 s** until `succeeded`, then use `video.uri` (a `seed-media://` artifact).
-- **The provider's `source_url` is valid for only about one hour** (`source_expires_at` is an estimate: first poll plus one hour). Persist promptly; the default `persist_output=true` does so on the first successful poll when run in the background, and later polls return the cached artifact. `persistence` is `not_applicable` for any non-succeeded status.
+- **Persist the temporary HTTPS `source_url` promptly.** Each successful poll estimates `source_expires_at` as one hour from that poll. Polling again does not guarantee a renewed link. The default `persist_output=true` saves the video on the first successful background poll. Later polls reuse the cached artifact. `persistence` is `not_applicable` for any non-succeeded status.
 - **`omnihuman_cancel_task` only cancels a `queued` task.** A started or finished task returns `canceled=false` with a `message`, not an error. Right after creation the provider may reject the ID as invalid: wait a few seconds and retry.
 
 ## Artifacts
@@ -93,7 +97,7 @@ with the artifact, especially for PCM.
 
 - **Provider URLs expire fast: 2 h for Seed Audio 1.0, 24 h for ModelArk image/video, about 1 h for OmniHuman video.** Durable artifacts survive 7 days by default (`ARTIFACT_TTL_SECONDS`; see [environment.md](environment.md)).
 - **Artifacts are owner-checked** against the calling principal. Shared-key members can read one another's team artifacts. The `seed-media://artifacts/{artifact_id}` resource needs a canonical UUID and returns the bytes with the right MIME type; in `api_key` mode it checks the fixed team's `artifacts:read` scope.
-- **`seed_media_get_artifact` returns the whole file as Base64 in context.** Use it only for small files or remote (HTTP) deployments with no shared filesystem; on stdio prefer the export tool or a local `output_path`.
+- **`seed_media_get_artifact` returns the whole file as Base64 in context.** Use it for small files or remote HTTP deployments with no shared filesystem. Its `expires_at` is the stored copy's expiry when known. On stdio prefer the export tool or a local `output_path`.
 - **`seed_media_export_artifact` is stdio only.** Without `destination_path` it returns the artifact's path inside the store (`copied=false`), which is only possible when the store is on the local filesystem; with an object-storage backend it errors and asks for a `destination_path`. With `destination_path` (absolute, inside an allowed output root) it writes an atomic copy (`copied=true`). An existing file with different content is replaced only with `overwrite=true`; identical content always succeeds.
 
 ### Local output paths
@@ -110,6 +114,9 @@ with the artifact, especially for PCM.
 - Inside `ark_job_submit` there are no MCP roots, so these options need `OUTPUT_ROOTS` on the server and are otherwise rejected before any provider call; see [background-job-output.md](background-job-output.md).
 
 ### Persistence fallbacks: never lose a billed output
+
+Directory exports give sibling inline fallbacks distinct names within one
+call, such as `output.png` and `output-2.png`. Use the returned `local_path`.
 
 When durable storage fails after the store's own download retries, the call still **succeeds** within the fallback bounds below and the `ArtifactRef` carries `persistence_error` (`code`, `message`, `retryable`, `artifact_limit_bytes`, `source_url_expires_at`). **Always check `persistence_error`** on results from Seedream, Seed Audio, Seed TTS and the task pollers.
 

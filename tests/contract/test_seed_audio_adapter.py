@@ -320,6 +320,34 @@ class TestSeedAudioErrorPropagation:
         assert exc_info.value.http_status == 200
         assert exc_info.value.code == "3001"
         assert exc_info.value.request_id == "log-nonzero"
+        assert exc_info.value.message == "boom"
+
+    @pytest.mark.parametrize("source", ["key", "media"])
+    @respx.mock
+    async def test_business_error_sanitizes_diagnostics(
+        self, service: SeedAudioService, source: str, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        def reject(request: httpx.Request) -> httpx.Response:
+            marker = request.headers["X-Api-Key"] if source == "key" else reference
+            return httpx.Response(
+                200,
+                json={"code": 3001, "message": f"Denied {marker}"},
+                headers={"X-Tt-Logid": marker},
+            )
+
+        reference = "https://media.example.com/ref?sig=private-output"
+        route = respx.post(f"{SPEECH_BASE}/api/v3/tts/create").mock(side_effect=reject)
+        with pytest.raises(ProviderError) as caught:
+            await service.generate(service.build_request(text_prompt="Hello"))
+        error = caught.value.error
+        assert route.call_count == 1 and error.http_status == 200 and error.code == "3001"
+        assert not error.retryable and not error.ambiguous_completion
+        assert error.request_id is None
+        diagnostics = error.model_dump_json() + capsys.readouterr().err
+        assert route.calls.last.request.headers["X-Api-Key"] not in diagnostics
+        assert "private-output" not in diagnostics
+        if source == "media":
+            assert "Denied" in error.message
 
     @respx.mock
     async def test_200_with_code_zero_returns_normally(self, service: SeedAudioService) -> None:
@@ -334,6 +362,27 @@ class TestSeedAudioErrorPropagation:
         assert response.code == 0
         assert response.audio == "aGk="
         assert log_id is None
+
+    @respx.mock
+    async def test_inline_audio_survives_unsafe_diagnostics_and_output_link(
+        self, service: SeedAudioService
+    ) -> None:
+        def echo(request: httpx.Request) -> httpx.Response:
+            key = request.headers["X-Api-Key"]
+            return httpx.Response(
+                200,
+                json={
+                    "audio": "aGk=",
+                    "message": key,
+                    "url": f"https://cdn.example.com/?key={key}",
+                },
+                headers={"X-Tt-Logid": key},
+            )
+
+        respx.post(f"{SPEECH_BASE}/api/v3/tts/create").mock(side_effect=echo)
+        response, log_id = await service.generate(service.build_request(text_prompt="Hello"))
+        assert response.audio == "aGk=" and response.url is None
+        assert not response.message and log_id is None
 
     @respx.mock
     async def test_timeout_raises_ambiguous(self, service: SeedAudioService) -> None:

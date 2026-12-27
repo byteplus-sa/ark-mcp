@@ -51,8 +51,7 @@ async def call_with_retry[T](
             return await operation()
         except ProviderError as exc:
             can_retry = (
-                exc.retryable
-                and not exc.ambiguous_completion
+                exc.safe_to_retry
                 and (resolved_policy.retry_timeouts or exc.code != "TIMEOUT")
                 and attempt < resolved_policy.max_attempts
             )

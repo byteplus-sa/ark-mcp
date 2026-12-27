@@ -60,6 +60,30 @@ def test_free_image_rate_is_not_replaced_by_builtin_price() -> None:
     assert estimate_cost(product="image", variations=1, model_id="model") == 0
 
 
+@pytest.mark.parametrize("price,expected", [(0.00001, 0.00001), (0.0000001, 0.000001)])
+def test_paid_pieces_cannot_round_to_free(price: float, expected: float) -> None:
+    _populate(("ToICompletion", price, "Piece"))
+    assert image_cost_estimate("model", 1) == (expected, "catalog")
+
+
+def test_understanding_rounds_once_at_the_microdollar_boundary() -> None:
+    assert (
+        estimate_cost(product="understanding", variations=1, prompt_tokens=2, max_tokens=4)
+        == 0.000013
+    )
+    _populate(("InferencePrompt", 0.000009, "K tokens"), ("InferenceCompletion", 0.002, "K tokens"))
+    assert (
+        estimate_cost(
+            product="understanding",
+            variations=1,
+            prompt_tokens=1000,
+            max_tokens=1,
+            model_id="model",
+        )
+        == 0.000011
+    )
+
+
 @pytest.mark.parametrize("price", [0, 0.045])
 def test_image_estimate_returns_catalog_source_from_one_lookup(price: float) -> None:
     _populate(("ToICompletion", price, "Piece"))
@@ -104,7 +128,9 @@ def test_video_cost_still_uses_bound_family() -> None:
     )
 
 
-@pytest.mark.parametrize("price", [-1, float("nan"), float("inf")])
+@pytest.mark.parametrize("price", [False, True, -1, float("nan"), float("inf")])
 def test_invalid_catalog_prices_are_rejected(price: float) -> None:
     with pytest.raises(ValidationError):
         ChargeItem(charge_type="ToICompletion", price=price, list_price=1, unit="Piece")
+    with pytest.raises(ValidationError):
+        ChargeItem(charge_type="ToICompletion", price=1, list_price=price, unit="Piece")

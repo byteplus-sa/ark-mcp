@@ -12,8 +12,10 @@ from typing import Any
 import pytest
 from fastmcp.tools import ToolResult
 
+from ark_mcp.domain.artifacts import ArtifactRef, MediaType
 from ark_mcp.domain.errors import NormalizedProviderError, ProviderError
 from ark_mcp.providers.modelark.seedance import SeedanceService
+from ark_mcp.security.auth_context import PrincipalContext
 from ark_mcp.tools.seedance_create_task import (
     SeedanceAudioInput,
     SeedanceCreateTaskInput,
@@ -30,6 +32,45 @@ async def _mock_close(self: SeedanceService) -> None:
 
 class TestSeedanceCreateTaskTool:
     """Integration tests for seedance_create_task."""
+
+    @pytest.mark.parametrize(
+        "owner",
+        [
+            PrincipalContext(),
+            PrincipalContext(principal_id="other"),
+            PrincipalContext(tenant_id="other"),
+        ],
+    )
+    async def test_reused_task_id_preserves_owner_and_cached_outputs(
+        self, owner: PrincipalContext, fake_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        runtime = fake_ctx.lifespan_context["runtime"]
+        key = ("modelark", "duplicate")
+        await runtime.ownership_store.record(*key, owner)
+        output = ArtifactRef(
+            id="original",
+            uri="seed-media://artifacts/original",
+            media_type=MediaType.VIDEO,
+            mime_type="video/mp4",
+            created_at="2026-01-01T00:00:00Z",
+        )
+        await runtime.task_artifact_cache.set(*key, {"video": output})
+
+        async def duplicate(self: SeedanceService, request: Any) -> tuple[str, str]:
+            return key[1], "req-duplicate"
+
+        monkeypatch.setattr(SeedanceService, "create_task", duplicate)
+        request = SeedanceCreateTaskInput(prompt="a bird in flight")
+        if owner == PrincipalContext():
+            result = await seedance_create_task(request, fake_ctx)
+            assert result.submitted == 1 and result.tasks[0].task_id == key[1]
+        else:
+            with pytest.raises(PermissionError):
+                await seedance_create_task(request, fake_ctx)
+            with pytest.raises(PermissionError):
+                await runtime.ownership_store.require_owner(*key, PrincipalContext())
+        await runtime.ownership_store.require_owner(*key, owner)
+        assert await runtime.task_artifact_cache.get(*key) == {"video": output}
 
     async def test_create_task_success(
         self,

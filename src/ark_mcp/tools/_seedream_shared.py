@@ -5,18 +5,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field, model_validator
 
 from ark_mcp.artifacts.image_inspection import inspect_image_bytes
 from ark_mcp.artifacts.store import MAX_IMAGE_ARTIFACT_BYTES, ArtifactPersistenceError
 from ark_mcp.config.env import get_settings
-from ark_mcp.config.model_capabilities import (
-    SEEDREAM_5_5_2K_MAX_PIXELS,
-    ModelFamily,
-    image_size_dimensions,
-)
 from ark_mcp.domain.artifacts import ArtifactRef, MediaType
 from ark_mcp.domain.errors import ProviderError
 from ark_mcp.domain.models import (
@@ -27,35 +22,38 @@ from ark_mcp.domain.models import (
     VariationResult,
     VariationSummary,
 )
-from ark_mcp.observability.logger import info as log_info
 from ark_mcp.providers.modelark.seedream import SeedreamService
 from ark_mcp.providers.retry import call_with_retry
 from ark_mcp.runtime import billed_provider_slot, get_principal, get_runtime
 from ark_mcp.security.media_policy import decode_base64_safely
-from ark_mcp.tools._cost import DEFAULT_MAX_CONCURRENT, image_cost_estimate
-from ark_mcp.tools._parallel import VariationProgress, run_variation_batch, variation_batch_deadline
+from ark_mcp.tools._parallel import (
+    VariationProgress,
+    run_provider_variations,
+    variation_batch_deadline,
+)
 from ark_mcp.tools._persistence import (
     persist_base64,
     persist_from_url,
     persistence_issue,
-    persistence_variation_error,
     provider_url_ref,
 )
+from ark_mcp.tools._seedream_cost import SeedreamBudget
 
 if TYPE_CHECKING:
     from fastmcp import Context
 
+    from ark_mcp.artifacts.store import ArtifactStore
     from ark_mcp.config.model_capabilities import ImageCapabilities
     from ark_mcp.providers.modelark.schemas import (
+        SeedreamImageData,
         SeedreamProviderRequest,
         SeedreamProviderResponse,
     )
+    from ark_mcp.security.auth_context import PrincipalContext
     from ark_mcp.tools.seedream_generate_image import SeedreamGenerateInput
 
 MAX_PROMPT_CHARACTERS = 4000
 SOURCE_URL_LIFETIME = timedelta(hours=24)
-SEEDREAM_5_5_HIGH_RES_OUTPUT_USD = 0.079
-SEEDREAM_5_5_INPUT_IMAGE_USD = 0.008
 
 
 class EditCoordinate(BaseModel):
@@ -118,40 +116,6 @@ def build_seedream_request(
     )
 
 
-def seedream_cost_estimate(
-    request: SeedreamGenerateInput, caps: ImageCapabilities, count: int
-) -> tuple[float, Literal["catalog", "builtin"]]:
-    """Estimate the requested images, including input images at the 5.5 high-resolution rate."""
-    dimensions = image_size_dimensions(request.size)
-    if (
-        caps.family is ModelFamily.SEEDREAM_5_5
-        and dimensions is not None
-        and dimensions[0] * dimensions[1] > SEEDREAM_5_5_2K_MAX_PIXELS
-    ):
-        cost = (
-            SEEDREAM_5_5_HIGH_RES_OUTPUT_USD
-            + len(request.images or ()) * SEEDREAM_5_5_INPUT_IMAGE_USD
-        )
-        return round(count * cost, 4), "builtin"
-    return image_cost_estimate(caps.model_id, count)
-
-
-def log_seedream_cost_estimate(
-    request: SeedreamGenerateInput, caps: ImageCapabilities, *, request_count: int = 1
-) -> float:
-    """Log the whole estimate and return the cost of one provider request."""
-    images_per_request = request.max_images or 1
-    cost_per_request, source = seedream_cost_estimate(request, caps, images_per_request)
-    log_info(
-        "cost_estimate",
-        product="image",
-        variations=images_per_request * request_count,
-        estimated_cost_usd=round(cost_per_request * request_count, 4),
-        price_source="live" if source == "catalog" else source,
-    )
-    return cost_per_request
-
-
 def _source_expiry() -> str:
     return (datetime.now(UTC) + SOURCE_URL_LIFETIME).isoformat()
 
@@ -207,6 +171,9 @@ async def attach_image_inspection(
     image.artifact_id = artifact.id
     if not artifact.fallback_data and not artifact.uri.startswith("seed-media://artifacts/"):
         return
+    image.inspection = SeedreamImageInspection(
+        status="unavailable", issues=["inspection_unavailable"]
+    )
     try:
         async with asyncio.timeout(10):
             if artifact.fallback_data:
@@ -220,9 +187,6 @@ async def attach_image_inspection(
                 raw = stored.data
             inspection = await asyncio.to_thread(inspect_image_bytes, raw)
     except (OSError, ValueError, RuntimeError, ProviderError):
-        image.inspection = SeedreamImageInspection(
-            status="unavailable", issues=["inspection_unavailable"]
-        )
         return
     image.inspection = inspection
     if inspection.status != "verified":
@@ -263,39 +227,16 @@ async def store_response_images(
     source_expiry = _source_expiry()
     artifacts: list[ArtifactRef] = []
     for item in response.data:
-        mime_type = _mime_type(item.output_format, output_format)
-        if persist and item.b64_json:
-            artifacts.append(
-                await persist_base64(
-                    store,
-                    data=item.b64_json,
-                    media_type=MediaType.IMAGE,
-                    mime_type=mime_type,
-                    source_expires_at=source_expiry,
-                    auth=owner,
-                    provider_url=item.url,
-                )
-            )
-        elif persist and item.url:
-            artifacts.append(
-                await persist_from_url(
-                    store,
-                    url=item.url,
-                    media_type=MediaType.IMAGE,
-                    mime_type=mime_type,
-                    source_expires_at=source_expiry,
-                    auth=owner,
-                )
-            )
-        elif item.url:
-            artifacts.append(
-                provider_url_ref(
-                    url=item.url,
-                    media_type=MediaType.IMAGE,
-                    mime_type=mime_type,
-                    source_expires_at=source_expiry,
-                )
-            )
+        artifact = await _deliver_image(
+            item,
+            store,
+            owner,
+            persist=persist,
+            mime_type=_mime_type(item.output_format, output_format),
+            source_expiry=source_expiry,
+        )
+        if artifact is not None:
+            artifacts.append(artifact)
     return artifacts
 
 
@@ -309,118 +250,87 @@ async def run_seedream_variations(
 ) -> tuple[VariationSummary, list[SeedreamGenerationMetadata]]:
     """Generate one image per prompt in parallel, capturing failures per variation."""
     settings = get_settings()
-    estimated_cost = log_seedream_cost_estimate(request, caps, request_count=len(prompts))
+    budget = SeedreamBudget(request, caps)
     store = get_runtime(ctx).artifact_store
     owner = get_principal(ctx)
+    # Share resolved image URIs. Prompts and seeds have already been validated.
+    template = build_seedream_request(request, caps, images, prompt=prompts[0], seed=seeds[0])
     service = SeedreamService()
     generations: dict[int, SeedreamGenerationMetadata] = {}
 
     async def generate_one(index: int, progress: VariationProgress) -> VariationResult:
-        try:
-            provider_request = build_seedream_request(
-                request, caps, images, prompt=prompts[index], seed=seeds[index]
-            )
-            async with billed_provider_slot(
-                ctx,
-                provider="modelark",
-                product="image",
-                estimated_cost_usd=estimated_cost,
-            ):
-                progress.phase = "generating"
-                response, request_id = await call_with_retry(
-                    lambda: service.generate(provider_request)
-                )
-            generations[index] = generation_metadata(
-                response, provider_request, request_id, variation_index=index
-            )
-            item_errors = service.extract_item_errors(response)
-            if not response.data or not (response.data[0].url or response.data[0].b64_json):
-                error = item_errors[0]
-                return VariationResult(
-                    index=index,
-                    seed=seeds[index],
-                    request_id=request_id,
-                    error=VariationError(
-                        code=error.code or "NO_OUTPUT",
-                        message=error.message,
-                        request_id=request_id,
-                        phase="generating",
-                    ),
-                )
-            artifact = await _persist_variation(
-                response,
-                request,
-                store,
-                owner,
-                progress,
-                index,
-                seeds[index],
-                request_id,
-                output_format=provider_request.output_format,
-            )
-            if artifact is None:
-                return VariationResult(
-                    index=index,
-                    seed=seeds[index],
-                    request_id=request_id,
-                    error=VariationError(
-                        code="NO_DELIVERABLE_OUTPUT",
-                        message="Provider output cannot be delivered with these persistence settings.",
-                        request_id=request_id,
-                        phase="persisting",
-                    ),
-                )
-            progress.phase = "persisting"
-            progress.partial = VariationResult(
-                index=index, seed=seeds[index], artifact=artifact, request_id=request_id
-            )
-            generations[index].images[0].artifact_id = artifact.id
-            if artifact.fallback_data or artifact.uri.startswith("seed-media://artifacts/"):
-                generations[index].images[0].inspection = SeedreamImageInspection(
-                    status="unavailable", issues=["inspection_unavailable"]
-                )
-            await attach_image_inspection(
-                ctx, artifact, generations[index].images[0], provider_request
-            )
-            return progress.partial
-        except ProviderError as exc:
-            return VariationResult(
-                index=index,
-                seed=seeds[index],
-                error=VariationError(
-                    code=exc.code or "PROVIDER_ERROR",
-                    message=exc.message,
-                    request_id=exc.request_id,
-                    retryable=exc.retryable,
-                    ambiguous_completion=bool(exc.ambiguous_completion),
-                ),
-                request_id=exc.request_id,
-            )
-        except ArtifactPersistenceError as exc:
-            return VariationResult(
-                index=index, seed=seeds[index], error=persistence_variation_error(exc)
-            )
-        except Exception as exc:
-            return VariationResult(
-                index=index,
-                seed=seeds[index],
-                error=VariationError(code="UNEXPECTED_ERROR", message=str(exc)),
-            )
-
-    try:
-        summary = await run_variation_batch(
-            count=len(prompts),
-            factory=generate_one,
-            batch_deadline=variation_batch_deadline(len(prompts), settings),
-            max_concurrent=DEFAULT_MAX_CONCURRENT,
+        provider_request = template.model_copy(
+            update={"prompt": prompts[index], "seed": seeds[index]}
         )
-    finally:
-        await service.close()
-    log_info(
-        "seedream_variations_complete",
-        total=summary.total,
-        succeeded=summary.succeeded,
-        failed=summary.failed,
+        async with billed_provider_slot(
+            ctx,
+            provider="modelark",
+            product="image",
+            estimated_cost_usd=budget.per_request,
+        ) as record_cost:
+            progress.phase = "generating"
+            response, request_id = await call_with_retry(lambda: service.generate(provider_request))
+            budget.settle(response, record_cost)
+        generations[index] = generation_metadata(
+            response, provider_request, request_id, variation_index=index
+        )
+        if not response.data or not (response.data[0].url or response.data[0].b64_json):
+            error = service.extract_item_errors(response)[0]
+            return VariationResult(
+                index=index,
+                seed=seeds[index],
+                request_id=request_id,
+                error=VariationError(
+                    code=error.code or "NO_OUTPUT",
+                    message=error.message,
+                    request_id=request_id,
+                    phase="generating",
+                ),
+            )
+        item = response.data[0]
+        mime_type = _mime_type(item.output_format, provider_request.output_format)
+        expiry = _source_expiry()
+        progress.phase = "persisting"
+        if item.url and request.persist:
+            progress.partial = VariationResult(
+                index=index,
+                seed=seeds[index],
+                request_id=request_id,
+                artifact=_deadline_fallback(item.url, mime_type, expiry),
+            )
+        artifact = await _deliver_image(
+            item,
+            store,
+            owner,
+            persist=request.persist,
+            mime_type=mime_type,
+            source_expiry=expiry,
+        )
+        if artifact is None:
+            return VariationResult(
+                index=index,
+                seed=seeds[index],
+                request_id=request_id,
+                error=VariationError(
+                    code="NO_DELIVERABLE_OUTPUT",
+                    message="Provider output cannot be delivered with these persistence settings.",
+                    request_id=request_id,
+                    phase="persisting",
+                ),
+            )
+        progress.partial = VariationResult(
+            index=index, seed=seeds[index], artifact=artifact, request_id=request_id
+        )
+        await attach_image_inspection(ctx, artifact, generations[index].images[0], provider_request)
+        return progress.partial
+
+    summary = await run_provider_variations(
+        len(prompts),
+        generate_one,
+        product="seedream",
+        seeds=seeds,
+        close=service.close,
+        batch_deadline=variation_batch_deadline(len(prompts), settings),
     )
     for result in summary.variations:
         metadata = generations.get(result.index)
@@ -429,71 +339,56 @@ async def run_seedream_variations(
     return summary, [generations[index] for index in sorted(generations)]
 
 
-async def _persist_variation(
-    response: SeedreamProviderResponse,
-    request: Any,
-    store: Any,
-    owner: Any,
-    progress: VariationProgress,
-    index: int,
-    seed: int | None,
-    request_id: str | None,
+def _deadline_fallback(url: str, mime_type: str, expiry: str) -> ArtifactRef:
+    """Retain a recoverable provider URL while a variation is still persisting."""
+    issue = ArtifactPersistenceError(
+        "storage_failed",
+        "Persistence did not finish before the batch deadline.",
+        retryable=True,
+    )
+    return provider_url_ref(
+        url=url,
+        media_type=MediaType.IMAGE,
+        mime_type=mime_type,
+        source_expires_at=expiry,
+        issue=persistence_issue(issue, MediaType.IMAGE, source_url_expires_at=expiry),
+    )
+
+
+async def _deliver_image(
+    item: SeedreamImageData,
+    store: ArtifactStore,
+    owner: PrincipalContext,
     *,
-    output_format: str | None,
+    persist: bool,
+    mime_type: str,
+    source_expiry: str,
 ) -> ArtifactRef | None:
-    if not response.data:
-        return None
-    item = response.data[0]
-    mime_type = _mime_type(item.output_format, output_format)
-    source_expiry = _source_expiry()
-    if item.url:
-        progress.partial = VariationResult(
-            index=index,
-            seed=seed,
-            artifact=provider_url_ref(
-                url=item.url,
-                media_type=MediaType.IMAGE,
-                mime_type=mime_type,
-                source_expires_at=source_expiry,
-                issue=persistence_issue(
-                    ArtifactPersistenceError(
-                        "storage_failed",
-                        "Persistence did not finish before the batch deadline.",
-                        retryable=True,
-                    ),
-                    MediaType.IMAGE,
-                    source_url_expires_at=source_expiry,
-                ),
-            ),
-            request_id=request_id,
+    """Prefer inline data when storing, otherwise deliver the existing provider URL."""
+    if persist and item.b64_json:
+        return await persist_base64(
+            store,
+            data=item.b64_json,
+            media_type=MediaType.IMAGE,
+            mime_type=mime_type,
+            source_expires_at=source_expiry,
+            auth=owner,
+            provider_url=item.url,
         )
-    if request.persist:
-        progress.phase = "persisting"
-        if item.b64_json:
-            return await persist_base64(
-                store,
-                data=item.b64_json,
-                media_type=MediaType.IMAGE,
-                mime_type=mime_type,
-                source_expires_at=source_expiry,
-                auth=owner,
-                provider_url=item.url,
-            )
-        if item.url:
-            return await persist_from_url(
-                store,
-                url=item.url,
-                media_type=MediaType.IMAGE,
-                mime_type=mime_type,
-                source_expires_at=source_expiry,
-                auth=owner,
-            )
+    if not item.url:
         return None
-    if item.url:
-        return provider_url_ref(
+    if persist:
+        return await persist_from_url(
+            store,
             url=item.url,
             media_type=MediaType.IMAGE,
             mime_type=mime_type,
             source_expires_at=source_expiry,
+            auth=owner,
         )
-    return None
+    return provider_url_ref(
+        url=item.url,
+        media_type=MediaType.IMAGE,
+        mime_type=mime_type,
+        source_expires_at=source_expiry,
+    )

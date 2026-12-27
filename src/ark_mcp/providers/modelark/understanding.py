@@ -9,8 +9,6 @@ from __future__ import annotations
 
 from typing import Any
 
-import httpx
-
 from ark_mcp.config.env import get_settings
 from ark_mcp.observability.logger import debug as log_debug
 from ark_mcp.providers.modelark.client import ModelArkGateway
@@ -21,8 +19,8 @@ from ark_mcp.providers.modelark.schemas import (
     ChatMessage,
     ChatThinkingConfig,
     ChatUsage,
+    data_uri_prefix,
 )
-from ark_mcp.providers.modelark.seedance import _parse_success_body
 
 
 class SeedUnderstandingService:
@@ -44,24 +42,14 @@ class SeedUnderstandingService:
         Raises ``ProviderError`` on non-2xx responses or timeouts.
         """
         log_debug("chat_completion", model=request.model, stream=request.stream)
-        try:
-            response = await self._gateway.post(
-                "/chat/completions", request.model_dump(exclude_none=True)
-            )
-        except httpx.TimeoutException:
-            raise ModelArkGateway.normalize_timeout("chat_completion", side_effect=False) from None
-        except httpx.ConnectError as exc:
-            raise ModelArkGateway.normalize_connection_error("chat_completion", exc) from exc
-        except httpx.TransportError as exc:
-            raise ModelArkGateway.normalize_transport_error("chat_completion", exc) from exc
-
+        response, parsed = await self._gateway.post_model(
+            "/chat/completions",
+            request,
+            ChatCompletionProviderResponse,
+            operation="chat_completion",
+            side_effect=False,
+        )
         request_id = ModelArkGateway.extract_request_id(response)
-
-        if response.status_code >= 400:
-            raise ModelArkGateway.normalize_error(response, "chat_completion")
-
-        body = _parse_success_body(response, "chat_completion")
-        parsed = ChatCompletionProviderResponse.model_validate(body)
         log_debug(
             "chat_completion_complete",
             model=request.model,
@@ -105,64 +93,33 @@ class SeedUnderstandingService:
         """
         content_parts: list[ChatContentPart] = []
 
-        if image_parts:
-            for part in image_parts:
-                if part.get("kind") == "url":
-                    content_parts.append(
-                        ChatContentPart(
-                            type="image_url",
-                            image_url={"url": part["url"]},
-                        )
-                    )
-                elif part.get("kind") == "base64":
-                    mime = part.get("mime_type", "image/png")
-                    content_parts.append(
-                        ChatContentPart(
-                            type="image_url",
-                            image_url={"url": f"data:{mime};base64,{part['data']}"},
-                        )
-                    )
+        for part in image_parts or ():
+            url = data_uri_prefix(part) + part["data"] if part["kind"] == "base64" else part["url"]
+            content_parts.append(ChatContentPart(type="image_url", image_url={"url": url}))
 
-        if video_parts:
-            for part in video_parts:
-                if part.get("kind") == "url":
-                    content_parts.append(
-                        ChatContentPart(
-                            type="video_url",
-                            video_url={"url": part["url"]},
-                        )
-                    )
-                elif part.get("kind") == "base64":
-                    raise ValueError(
-                        "Video Base64 is not supported by the chat endpoint; "
-                        "upload via media_upload and pass a URL."
-                    )
+        for part in video_parts or ():
+            if part["kind"] == "base64":
+                raise ValueError(
+                    "Video Base64 is not supported by the chat endpoint; "
+                    "upload via media_upload and pass a URL."
+                )
+            content_parts.append(ChatContentPart(type="video_url", video_url={"url": part["url"]}))
 
-        if audio_parts:
-            for part in audio_parts:
-                if part.get("kind") == "url":
-                    content_parts.append(
-                        ChatContentPart(type="input_audio", input_audio={"url": part["url"]})
-                    )
-                elif part.get("kind") == "base64":
-                    content_parts.append(
-                        ChatContentPart(
-                            type="input_audio",
-                            input_audio={"data": part["data"], "format": part["format"]},
-                        )
-                    )
-                elif part.get("kind") == "file_id":
-                    content_parts.append(
-                        ChatContentPart(
-                            type="input_audio", input_audio={"file_id": part["file_id"]}
-                        )
-                    )
-                elif part.get("kind") == "video_file_id":
-                    # A Files API video: input_audio rejects video containers, so
-                    # the soundtrack is sent as a video part.
-                    content_parts.append(
-                        ChatContentPart(type="video_url", video_url={"file_id": part["file_id"]})
-                    )
+        for part in audio_parts or ():
+            kind = part["kind"]
+            if kind == "video_file_id":
+                # input_audio rejects video containers, even for soundtracks.
+                content_parts.append(
+                    ChatContentPart(type="video_url", video_url={"file_id": part["file_id"]})
+                )
+                continue
+            if kind == "base64":
+                audio = {"data": part["data"], "format": part["format"]}
+            elif kind in ("url", "file_id"):
+                audio = {kind: part[kind]}
+            else:
+                raise ValueError("Unsupported audio input kind.")
+            content_parts.append(ChatContentPart(type="input_audio", input_audio=audio))
 
         content_parts.append(ChatContentPart(type="text", text=prompt))
 
@@ -170,10 +127,6 @@ class SeedUnderstandingService:
         if system:
             messages.append(ChatMessage(role="system", content=system))
         messages.append(ChatMessage(role="user", content=content_parts))
-
-        thinking_config: ChatThinkingConfig | None = None
-        if thinking:
-            thinking_config = ChatThinkingConfig(type="enabled")
 
         return ChatCompletionProviderRequest(
             model=model,
@@ -183,7 +136,7 @@ class SeedUnderstandingService:
             top_p=top_p,
             repetition_penalty=repetition_penalty,
             reasoning_effort=reasoning_effort if thinking else None,
-            thinking=thinking_config,
+            thinking=ChatThinkingConfig(type="enabled") if thinking else None,
             response_format=response_format,
             stream=False,
         )

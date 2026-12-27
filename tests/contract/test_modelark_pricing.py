@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import json
+from secrets import token_hex
 
 import httpx
 import pytest
 import respx
 
+from ark_mcp.config.env import Settings
+from ark_mcp.config.model_capabilities import SEED_AUDIO_1_0_MODEL
 from ark_mcp.domain.errors import ProviderError
+from ark_mcp.domain.tts import TTS_MODEL
 from ark_mcp.providers.byteplus_openapi.signing import OpenApiCredentials
 from ark_mcp.providers.modelark.openapi import ModelArkOpenApiGateway
-from ark_mcp.providers.modelark.pricing import PricingService
+from ark_mcp.providers.modelark.pricing import PricingService, catalog_name, refresh_price_book
 
 BASE = "https://ark-openapi.test.example.com"
 
@@ -30,7 +34,7 @@ def _service() -> PricingService:
     )
 
 
-def _item(name: str, *, state: str = "Available") -> dict:
+def _item(name: str, *, state: str = "Available") -> dict[str, object]:
     return {
         "FoundationModelName": name,
         "DisplayName": name.title(),
@@ -53,7 +57,7 @@ def _item(name: str, *, state: str = "Available") -> dict:
     }
 
 
-def _envelope(items: list[dict], total: int | None = None) -> dict:
+def _envelope(items: list[dict[str, object]], total: int | None = None) -> dict[str, object]:
     return {
         "ResponseMetadata": {"RequestId": "req-1", "Action": "ListModelChargeItems"},
         "Result": {
@@ -63,6 +67,30 @@ def _envelope(items: list[dict], total: int | None = None) -> dict:
             "TotalCount": len(items) if total is None else total,
         },
     }
+
+
+@pytest.mark.parametrize("modelark_enabled", [False, True])
+@respx.mock
+async def test_audio_generation_joins_existing_signed_refresh(modelark_enabled: bool) -> None:
+    settings = Settings.model_validate(
+        {
+            "BYTEPLUS_MODELARK_API_KEY": token_hex(16) if modelark_enabled else "",
+            "BYTEPLUS_SEED_SPEECH_API_KEY": token_hex(16),
+            "BYTEPLUS_MODELARK_ACCESS_KEY": token_hex(16),
+            "BYTEPLUS_MODELARK_SECRET_KEY": token_hex(16),
+            "BYTEPLUS_MODELARK_OPENAPI_BASE_URL": BASE,
+        }
+    )
+    route = respx.post(f"{BASE}/").respond(200, json=_envelope([]))
+    assert await refresh_price_book(settings=settings)
+    assert route.call_count == 1
+    request = route.calls.last.request
+    assert request.url.params["Action"] == "ListModelChargeItems"
+    assert request.headers["Authorization"].startswith("HMAC-SHA256 ")
+    names = json.loads(request.content)["Filter"]["FoundationModelNames"]
+    assert names.count("dola-seed-audio-1-5") == int(modelark_enabled)
+    assert catalog_name(settings.seed_audio_understanding_model) in names
+    assert SEED_AUDIO_1_0_MODEL not in names and TTS_MODEL not in names
 
 
 @respx.mock

@@ -24,17 +24,17 @@ from fastmcp import Context
 from fastmcp.tools import ToolResult
 from pydantic import Field, model_validator
 
-from ark_mcp.config.env import get_settings
 from ark_mcp.domain.artifacts import MediaType
 from ark_mcp.domain.errors import ProviderError
 from ark_mcp.domain.media import MediaSource, MediaSourceKind
 from ark_mcp.providers.modelark.files import ModelArkFilesService
-from ark_mcp.security.output_paths import validate_output_target
+from ark_mcp.tools._catalog import tool_annotations
 from ark_mcp.tools._errors import provider_error_result
 from ark_mcp.tools._task_execution import context_log
 from ark_mcp.tools._understanding_shared import (
     SeedUnderstandOutput,
     UnderstandingOptions,
+    prepare_understanding,
     run_understanding,
 )
 
@@ -141,17 +141,8 @@ async def seed_audio_understand(
     speech_to_text. Oversized URL audio and rejected video inputs can use Files API
     (delivery); video frames also consume tokens. Requires background execution (ark_job_submit).
     """
-    await context_log(ctx, "info", "Starting Seed audio understanding")
-    await ctx.report_progress(progress=10, total=100)
-
-    settings = get_settings()
-    if not settings.has_understanding:
-        raise ValueError(
-            "BYTEPLUS_MODELARK_API_KEY is not configured. Set it in .env to enable understanding tools."
-        )
-
-    await validate_output_target(
-        input.save_to, ctx=ctx, settings=settings, kind="file", field="save_to"
+    settings, save_target = await prepare_understanding(
+        input, ctx, "Starting Seed audio understanding"
     )
     model_id = settings.seed_audio_understanding_model
     delivery: list[AudioDelivery] = [
@@ -201,7 +192,7 @@ async def seed_audio_understand(
         result = await run_understanding(
             input,
             ctx,
-            settings=settings,
+            save_target=save_target,
             model_id=model_id,
             supports_thinking=True,
             output_cls=SeedAudioUnderstandOutput,
@@ -224,9 +215,4 @@ async def seed_audio_understand(
 
 
 # save_to writes local files, so the tool is not read-only.
-TOOL_ANNOTATIONS = {
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": False,
-    "openWorldHint": True,
-}
+TOOL_ANNOTATIONS = tool_annotations()

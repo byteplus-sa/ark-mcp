@@ -306,6 +306,15 @@ class TestSettings:
         assert settings.readiness_check_providers is True
         assert settings.readiness_provider_timeout_seconds == 5.0
 
+    @pytest.mark.parametrize("invalid", [False, True, "inf", "nan"])
+    def test_daily_budget_requires_a_finite_amount(self, invalid: object) -> None:
+        with pytest.raises(ValueError):
+            Settings(_env_file=None, DAILY_BUDGET_USD=invalid)
+
+    def test_daily_budget_accepts_numeric_zero_and_decimal_strings(self) -> None:
+        for raw, amount in ((0, 0.0), ("0", 0.0), ("0.01", 0.01)):
+            assert Settings(_env_file=None, DAILY_BUDGET_USD=raw).daily_budget_usd == amount
+
     def test_rate_limit_defaults(self) -> None:
         settings = Settings(_env_file=None)
         assert settings.rate_limit_rpm == 0

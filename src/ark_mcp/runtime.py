@@ -15,27 +15,37 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from decimal import MAX_PREC, Decimal, DecimalException, localcontext
+from decimal import Context as DecimalContext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
+from weakref import WeakValueDictionary
 
 from cachetools import TTLCache
 from fastmcp.server.dependencies import get_access_token
+from pydantic import TypeAdapter, ValidationError
 
 from ark_mcp.artifacts.filesystem_store import FilesystemArtifactStore
 from ark_mcp.artifacts.object_storage_store import ObjectStorageArtifactStore
 from ark_mcp.config.env import Settings
 from ark_mcp.domain.artifacts import ArtifactRef
 from ark_mcp.domain.errors import ProviderError
+from ark_mcp.domain.pricing import valid_usd_amount
 from ark_mcp.observability.logger import info as log_info
 from ark_mcp.observability.logger import warning as log_warning
 from ark_mcp.observability.metrics import BUDGET_REJECTIONS
 from ark_mcp.providers.modelark.moderation_limits import ModerationQueryLimiter
-from ark_mcp.providers.modelark.pricing import live_pricing_enabled, run_price_refresher
+from ark_mcp.providers.modelark.pricing import (
+    PriceBook,
+    live_pricing_enabled,
+    run_price_refresher,
+    use_price_book,
+)
 from ark_mcp.security.auth_context import AuthContext, PrincipalContext
 from ark_mcp.security.safe_downloader import SafeDownloader
 
 if TYPE_CHECKING:
-    from collections.abc import Coroutine
+    from collections.abc import Coroutine, Sequence
 
     from fastmcp import Context, FastMCP
 
@@ -48,7 +58,7 @@ def _open_sqlite_connection(database_path: Path) -> sqlite3.Connection:
     """Open a WAL-mode SQLite connection safe for thread-offloaded access.
 
     ``check_same_thread=False`` is required because database access is
-    dispatched to worker threads via :func:`_offload`. Each store owns an
+    dispatched to worker threads via :func:`asyncio.to_thread`. Each store owns an
     ``asyncio.Lock`` that serializes access to its connection object, so at
     most one thread touches a given connection at a time.
     """
@@ -57,11 +67,6 @@ def _open_sqlite_connection(database_path: Path) -> sqlite3.Connection:
     connection.execute("PRAGMA journal_mode=WAL").fetchone()
     connection.execute("PRAGMA busy_timeout=5000")
     return connection
-
-
-async def _offload[T](func: Callable[..., T], *args: Any) -> T:
-    """Run a synchronous callable in a worker thread, off the event loop."""
-    return await asyncio.to_thread(func, *args)
 
 
 async def _settle_worker[T](worker: asyncio.Task[T]) -> T:
@@ -87,7 +92,7 @@ async def _run_locked[T](
     loop so a slow commit cannot block unrelated MCP requests.
     """
     async with lock:
-        worker = asyncio.create_task(_offload(func))
+        worker = asyncio.create_task(asyncio.to_thread(func))
         try:
             return await asyncio.shield(worker)
         except asyncio.CancelledError:
@@ -96,7 +101,7 @@ async def _run_locked[T](
             try:
                 updated = await _settle_worker(worker)
                 if on_cancel is not None:
-                    await _settle_worker(asyncio.create_task(_offload(on_cancel, updated)))
+                    await _settle_worker(asyncio.create_task(asyncio.to_thread(on_cancel, updated)))
             except Exception:
                 log_warning("sqlite_cancellation_settlement_failed")
             raise
@@ -125,21 +130,25 @@ class ProviderLimiters:
         }
         self.modelark_seed_audio = asyncio.Semaphore(2)
         self._principal_limit = principal_limit
-        self._principals: TTLCache[str, asyncio.Semaphore] = TTLCache(
+        self._principals: TTLCache[tuple[str, str], asyncio.Semaphore] = TTLCache(
             maxsize=principal_cache_size,
             ttl=principal_ttl_seconds,
         )
+        # An eviction must never split a holder/waiter group across two semaphores.
+        self._live: WeakValueDictionary[tuple[str, str], asyncio.Semaphore] = WeakValueDictionary()
         self._cache_lock = asyncio.Lock()
 
     def provider(self, provider: ProviderKey) -> asyncio.Semaphore:
         return self._provider[provider]
 
     async def principal(self, owner: AuthContext) -> asyncio.Semaphore:
-        key = f"{owner.tenant_id}\0{owner.principal_id}"
+        key = (owner.tenant_id, owner.principal_id)
         async with self._cache_lock:
             limiter = self._principals.get(key)
             if limiter is None:
-                limiter = asyncio.Semaphore(self._principal_limit)
+                limiter = self._live.get(key)
+                if limiter is None:
+                    limiter = self._live[key] = asyncio.Semaphore(self._principal_limit)
                 self._principals[key] = limiter
             return limiter
 
@@ -239,45 +248,70 @@ class TaskArtifactPersistenceLocks:
 
     def __init__(self) -> None:
         self._entries: dict[tuple[str, str], _TaskArtifactLockEntry] = {}
-        self._registry_lock = asyncio.Lock()
 
     @asynccontextmanager
     async def acquire(self, provider: str, task_id: str) -> AsyncIterator[_TaskArtifactLockEntry]:
         """Serialize persistence for one provider task while leaving other tasks concurrent."""
         key = (provider, task_id)
-        async with self._registry_lock:
-            entry = self._entries.get(key)
-            if entry is None:
-                entry = _TaskArtifactLockEntry(lock=asyncio.Lock())
-                self._entries[key] = entry
-            entry.users += 1
-
+        # The runtime owns one event loop. Keep both registry mutations
+        # synchronous so cancellation cannot strand a reference in cleanup.
+        entry = self._entries.get(key)
+        if entry is None:
+            entry = self._entries[key] = _TaskArtifactLockEntry(lock=asyncio.Lock())
+        entry.users += 1
         try:
             async with entry.lock:
                 yield entry
         finally:
-            async with self._registry_lock:
-                entry.users -= 1
-                if entry.users == 0:
-                    self._entries.pop(key, None)
+            entry.users -= 1
+            if entry.users == 0:
+                del self._entries[key]
 
 
-def _ownership_timestamp(moment: datetime) -> str:
+def _utc_timestamp(moment: datetime) -> str:
     return moment.astimezone(UTC).isoformat(timespec="microseconds")
 
 
-class SQLiteTaskOwnershipStore:
-    """Small single-instance ownership database for provider task IDs."""
+class _SQLiteStore:
+    """One serialized connection per runtime store and atomic single-statement writes."""
 
     def __init__(self, database_path: Path) -> None:
         self._connection = _open_sqlite_connection(database_path)
-        self._ensure_schema()
-        self._connection.commit()
         self._lock = asyncio.Lock()
+
+    async def _write(self, query: str, *params: str) -> int:
+        def _run() -> int:
+            with self._connection:
+                return self._connection.execute(query, params).rowcount
+
+        return await _run_locked(self._lock, _run)
+
+    def _table_exists(self, table: str) -> bool:
+        row = self._connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+        ).fetchone()
+        return row is not None
+
+    async def ping(self) -> None:
+        await _run_locked(self._lock, lambda: self._connection.execute("SELECT 1").fetchone())
+
+    async def close(self) -> None:
+        await _run_locked(self._lock, self._connection.close)
+
+
+class SQLiteTaskOwnershipStore(_SQLiteStore):
+    """Small single-instance ownership database for provider task IDs."""
+
+    NOT_OWNED = "Task is not owned by the current principal."
+
+    def __init__(self, database_path: Path) -> None:
+        super().__init__(database_path)
+        self._ensure_schema()
 
     def _ensure_schema(self) -> None:
         """Create or migrate the ownership table to provider-scoped keys."""
         with self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
             columns = {
                 str(row[1])
                 for row in self._connection.execute("PRAGMA table_info(task_ownership)").fetchall()
@@ -301,22 +335,29 @@ class SQLiteTaskOwnershipStore:
             if legacy_exists:
                 self._connection.execute(
                     """
-                    INSERT OR REPLACE INTO task_ownership(
+                    INSERT INTO task_ownership(
                         provider, task_id, principal_id, tenant_id, created_at
                     )
                     SELECT 'modelark', task_id, principal_id, tenant_id, created_at
-                    FROM task_ownership_legacy
+                    FROM task_ownership_legacy WHERE true
+                    ON CONFLICT(provider, task_id) DO NOTHING
                     """
                 )
                 self._connection.execute("DROP TABLE task_ownership_legacy")
 
-    def _table_exists(self, table: str) -> bool:
-        return (
-            self._connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
-            ).fetchone()
-            is not None
-        )
+            # Legacy .isoformat() omitted zero microseconds. Without normalization,
+            # a whole-second row sorts before its own exclusive page cursor forever.
+            version = self._connection.execute("PRAGMA user_version").fetchone()[0]
+            if legacy_exists or version == 0:
+                self._connection.execute(
+                    """
+                    UPDATE task_ownership
+                    SET created_at = substr(created_at, 1, 19) || '.000000+00:00'
+                    WHERE created_at GLOB '????-??-??T??:??:??+00:00'
+                    """
+                )
+                if version == 0:
+                    self._connection.execute("PRAGMA user_version=1")
 
     def _create_table(self) -> None:
         self._connection.execute(
@@ -339,68 +380,62 @@ class SQLiteTaskOwnershipStore:
         )
 
     async def record(self, provider: str, task_id: str, owner: AuthContext) -> None:
-        created_at = _ownership_timestamp(datetime.now(UTC))
-
-        def _run() -> None:
-            self._connection.execute(
-                """
-                INSERT INTO task_ownership(
-                    provider, task_id, principal_id, tenant_id, created_at
-                )
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(provider, task_id) DO UPDATE SET
-                    principal_id = excluded.principal_id,
-                    tenant_id = excluded.tenant_id
-                """,
-                (
-                    provider,
-                    task_id,
-                    owner.principal_id,
-                    owner.tenant_id,
-                    created_at,
-                ),
-            )
-            self._connection.commit()
-
-        await _run_locked(self._lock, _run)
+        await self._write(
+            """
+            INSERT INTO task_ownership(provider, task_id, principal_id, tenant_id, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(provider, task_id) DO UPDATE SET
+                principal_id = excluded.principal_id,
+                tenant_id = excluded.tenant_id
+            """,
+            provider,
+            task_id,
+            owner.principal_id,
+            owner.tenant_id,
+            _utc_timestamp(datetime.now(UTC)),
+        )
 
     async def claim(self, provider: str, task_id: str, owner: AuthContext) -> bool:
-        created_at = _ownership_timestamp(datetime.now(UTC))
-
-        def _run() -> bool:
-            cursor = self._connection.execute(
-                """
-                INSERT INTO task_ownership(provider, task_id, principal_id, tenant_id, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(provider, task_id) DO NOTHING
-                """,
-                (provider, task_id, owner.principal_id, owner.tenant_id, created_at),
-            )
-            self._connection.commit()
-            return cursor.rowcount == 1
-
-        return await _run_locked(self._lock, _run)
+        inserted = await self._write(
+            """
+            INSERT INTO task_ownership(provider, task_id, principal_id, tenant_id, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(provider, task_id) DO NOTHING
+            """,
+            provider,
+            task_id,
+            owner.principal_id,
+            owner.tenant_id,
+            _utc_timestamp(datetime.now(UTC)),
+        )
+        return inserted == 1
 
     async def require_owner(self, provider: str, task_id: str, owner: AuthContext) -> None:
-        def _run() -> tuple[str, str] | None:
-            return cast(
-                "tuple[str, str] | None",
-                self._connection.execute(
-                    """
-                    SELECT principal_id, tenant_id FROM task_ownership
-                    WHERE provider = ? AND task_id = ?
-                    """,
-                    (provider, task_id),
-                ).fetchone(),
-            )
+        if not await self.owned_task_ids(provider, [task_id], owner):
+            raise PermissionError(self.NOT_OWNED)
 
-        row = await _run_locked(self._lock, _run)
-        if row is None:
-            if owner.is_local:
-                return
-            raise PermissionError("Task is not owned by the current principal.")
-        if row != (owner.principal_id, owner.tenant_id):
-            raise PermissionError("Task is not owned by the current principal.")
+    async def owned_task_ids(
+        self, provider: str, task_ids: Sequence[str], owner: AuthContext
+    ) -> set[str]:
+        """Check a poll in one read snapshot. Only a local caller can use unclaimed IDs."""
+        ids = tuple(task_ids)
+
+        def _run() -> set[str]:
+            allowed = set()
+            identity = owner.principal_id, owner.tenant_id
+            with self._connection as db:
+                db.execute("BEGIN")
+                for task_id in ids:
+                    row = db.execute(
+                        "SELECT principal_id, tenant_id FROM task_ownership "
+                        "WHERE provider = ? AND task_id = ?",
+                        (provider, task_id),
+                    ).fetchone()
+                    if row == identity or (row is None and owner.is_local):
+                        allowed.add(task_id)
+            return allowed
+
+        return await _run_locked(self._lock, _run)
 
     async def list_owned_tasks(
         self,
@@ -423,12 +458,11 @@ class SQLiteTaskOwnershipStore:
             provider,
             owner.tenant_id,
             owner.principal_id,
-            _ownership_timestamp(since),
+            _utc_timestamp(since),
         ]
         if before is not None:
-            query += " AND (created_at < ? OR (created_at = ? AND task_id < ?))"
-            cursor_time = _ownership_timestamp(before[0])
-            params.extend([cursor_time, cursor_time, before[1]])
+            query += " AND (created_at, task_id) < (?, ?)"
+            params.extend([_utc_timestamp(before[0]), before[1]])
         query += " ORDER BY created_at DESC, task_id DESC LIMIT ?"
         params.append(limit)
 
@@ -442,30 +476,15 @@ class SQLiteTaskOwnershipStore:
         ]
 
     async def prune(self, max_age_days: int) -> int:
-        cutoff = (datetime.now(UTC) - timedelta(days=max_age_days)).isoformat()
-
-        def _run() -> int:
-            cursor = self._connection.execute(
-                "DELETE FROM task_ownership WHERE created_at < ?",
-                (cutoff,),
-            )
-            self._connection.commit()
-            return cursor.rowcount if cursor.rowcount is not None else 0
-
-        return await _run_locked(self._lock, _run)
-
-    async def ping(self) -> None:
-        await _run_locked(self._lock, lambda: self._connection.execute("SELECT 1").fetchone())
-
-    async def close(self) -> None:
-        await _run_locked(self._lock, self._connection.close)
+        cutoff = _utc_timestamp(datetime.now(UTC) - timedelta(days=max_age_days))
+        return await self._write("DELETE FROM task_ownership WHERE created_at < ?", cutoff)
 
 
-class SQLiteObjectKeyOwnershipStore:
+class SQLiteObjectKeyOwnershipStore(_SQLiteStore):
     """SQLite ownership ledger for object-storage keys (``media_upload``)."""
 
     def __init__(self, database_path: Path) -> None:
-        self._connection = _open_sqlite_connection(database_path)
+        super().__init__(database_path)
         self._connection.execute(
             """
             CREATE TABLE IF NOT EXISTS object_key_ownership (
@@ -476,80 +495,64 @@ class SQLiteObjectKeyOwnershipStore:
             )
             """
         )
-        self._connection.commit()
-        self._lock = asyncio.Lock()
 
     async def record(self, object_key: str, owner: AuthContext) -> None:
-        created_at = datetime.now(UTC).isoformat()
-
-        def _run() -> None:
-            self._connection.execute(
-                """
-                INSERT INTO object_key_ownership(
-                    object_key, principal_id, tenant_id, created_at
-                )
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(object_key) DO UPDATE SET
-                    principal_id = excluded.principal_id,
-                    tenant_id = excluded.tenant_id,
-                    created_at = excluded.created_at
-                """,
-                (
-                    object_key,
-                    owner.principal_id,
-                    owner.tenant_id,
-                    created_at,
-                ),
-            )
-            self._connection.commit()
-
-        await _run_locked(self._lock, _run)
+        await self._write(
+            """
+            INSERT INTO object_key_ownership(object_key, principal_id, tenant_id, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(object_key) DO UPDATE SET
+                principal_id = excluded.principal_id,
+                tenant_id = excluded.tenant_id,
+                created_at = excluded.created_at
+            """,
+            object_key,
+            owner.principal_id,
+            owner.tenant_id,
+            datetime.now(UTC).isoformat(),
+        )
 
     async def require_owner(self, object_key: str, owner: AuthContext) -> None:
-        def _run() -> None:
-            row = self._connection.execute(
-                """
-                SELECT principal_id, tenant_id FROM object_key_ownership
-                WHERE object_key = ?
-                """,
-                (object_key,),
-            ).fetchone()
-            if row is None:
-                if owner.is_local:
-                    return
-                raise PermissionError("Object key is not owned by the current principal.")
-            if row != (owner.principal_id, owner.tenant_id):
-                raise PermissionError("Object key is not owned by the current principal.")
-            self._connection.execute(
-                "UPDATE object_key_ownership SET created_at = ? WHERE object_key = ?",
-                (datetime.now(UTC).isoformat(), object_key),
-            )
-            self._connection.commit()
+        if not await self.owned_keys({object_key}, owner):
+            raise PermissionError("Object key is not owned by the current principal.")
 
-        await _run_locked(self._lock, _run)
+    async def owned_keys(self, keys: set[str], owner: AuthContext) -> set[str]:
+        """Authorize a batch and refresh matching keys in one transaction."""
+
+        def _run() -> set[str]:
+            allowed = set()
+            now = datetime.now(UTC).isoformat()
+            with self._connection as db:
+                for key in keys:
+                    # Decide and refresh in the same statement. Another connection
+                    # cannot transfer a key between the check and the write.
+                    updated = db.execute(
+                        """UPDATE object_key_ownership SET created_at = ?
+                           WHERE object_key = ? AND principal_id = ? AND tenant_id = ?""",
+                        (now, key, owner.principal_id, owner.tenant_id),
+                    )
+                    if updated.rowcount == 1 or (
+                        owner.is_local
+                        and db.execute(
+                            "SELECT 1 FROM object_key_ownership WHERE object_key = ?", (key,)
+                        ).fetchone()
+                        is None
+                    ):
+                        allowed.add(key)
+            return allowed
+
+        return await _run_locked(self._lock, _run)
 
     async def prune(self, max_age_days: int) -> int:
         cutoff = (datetime.now(UTC) - timedelta(days=max_age_days)).isoformat()
 
-        def _run() -> int:
-            cursor = self._connection.execute(
-                "DELETE FROM object_key_ownership WHERE created_at < ?",
-                (cutoff,),
-            )
-            self._connection.commit()
-            return cursor.rowcount if cursor.rowcount is not None else 0
-
-        return await _run_locked(self._lock, _run)
-
-    async def ping(self) -> None:
-        await _run_locked(self._lock, lambda: self._connection.execute("SELECT 1").fetchone())
-
-    async def close(self) -> None:
-        await _run_locked(self._lock, self._connection.close)
+        return await self._write("DELETE FROM object_key_ownership WHERE created_at < ?", cutoff)
 
 
-class SQLiteTaskArtifactCache:
+class SQLiteTaskArtifactCache(_SQLiteStore):
     """SQLite-backed cache mapping provider task IDs to persisted artifact refs."""
+
+    _refs = TypeAdapter(dict[str, ArtifactRef | None])
 
     def __init__(
         self,
@@ -558,16 +561,15 @@ class SQLiteTaskArtifactCache:
         ttl_seconds: int = 86_400,
         max_size: int = 10_000,
     ) -> None:
-        self._connection = _open_sqlite_connection(database_path)
+        super().__init__(database_path)
         self._ensure_schema()
-        self._connection.commit()
-        self._lock = asyncio.Lock()
         self._ttl_seconds = ttl_seconds
         self._max_size = max_size
 
     def _ensure_schema(self) -> None:
         """Create or migrate the artifact cache to provider-scoped keys."""
         with self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
             columns = {
                 str(row[1])
                 for row in self._connection.execute("PRAGMA table_info(task_artifacts)").fetchall()
@@ -591,22 +593,15 @@ class SQLiteTaskArtifactCache:
             if legacy_exists:
                 self._connection.execute(
                     """
-                    INSERT OR REPLACE INTO task_artifacts(
+                    INSERT INTO task_artifacts(
                         provider, task_id, artifacts_json, created_at
                     )
                     SELECT 'modelark', task_id, artifacts_json, created_at
-                    FROM task_artifacts_legacy
+                    FROM task_artifacts_legacy WHERE true
+                    ON CONFLICT(provider, task_id) DO NOTHING
                     """
                 )
                 self._connection.execute("DROP TABLE task_artifacts_legacy")
-
-    def _table_exists(self, table: str) -> bool:
-        return (
-            self._connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
-            ).fetchone()
-            is not None
-        )
 
     def _create_table(self) -> None:
         self._connection.execute(
@@ -620,28 +615,49 @@ class SQLiteTaskArtifactCache:
             )
             """
         )
+        self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS task_artifacts_created ON task_artifacts(created_at)"
+        )
 
     async def get(self, provider: str, task_id: str) -> dict[str, ArtifactRef | None] | None:
+        return await self._read(provider, task_id, remove=False)
+
+    async def pop(self, provider: str, task_id: str) -> dict[str, ArtifactRef | None] | None:
+        return await self._read(provider, task_id, remove=True)
+
+    async def _read(
+        self, provider: str, task_id: str, *, remove: bool
+    ) -> dict[str, ArtifactRef | None] | None:
         def _run() -> tuple[str, str] | None:
-            return cast(
-                "tuple[str, str] | None",
-                self._connection.execute(
+            with self._connection as db:
+                if remove:
+                    db.execute("BEGIN IMMEDIATE")
+                row = db.execute(
                     """
                     SELECT artifacts_json, created_at FROM task_artifacts
                     WHERE provider = ? AND task_id = ?
                     """,
                     (provider, task_id),
-                ).fetchone(),
-            )
+                ).fetchone()
+                if remove and row is not None:
+                    db.execute(
+                        "DELETE FROM task_artifacts WHERE provider = ? AND task_id = ?",
+                        (provider, task_id),
+                    )
+                return cast("tuple[str, str] | None", row)
 
         row = await _run_locked(self._lock, _run)
         if row is None:
             return None
-        artifacts_json, created_at_str = row
-        created_at = datetime.fromisoformat(created_at_str)
-        if (datetime.now(UTC) - created_at).total_seconds() > self._ttl_seconds:
+        artifacts_json, created_at = row
+        age = datetime.now(UTC) - datetime.fromisoformat(created_at)
+        if age.total_seconds() > self._ttl_seconds:
             return None
-        return self._deserialize(artifacts_json)
+        try:
+            return self._refs.validate_json(artifacts_json)
+        except ValidationError:
+            # Legacy JSON can contain escaped surrogates from filesystem paths.
+            return self._refs.validate_python(json.loads(artifacts_json))
 
     async def set(
         self,
@@ -649,106 +665,82 @@ class SQLiteTaskArtifactCache:
         task_id: str,
         artifacts: dict[str, ArtifactRef | None],
     ) -> None:
-        artifacts_json = self._serialize(artifacts)
-        now = datetime.now(UTC).isoformat()
+        try:
+            artifacts_json = self._refs.dump_json(artifacts).decode()
+        except ValueError:
+            # Python's JSON encoder can escape paths that cannot encode as UTF-8.
+            artifacts_json = json.dumps(self._refs.dump_python(artifacts, mode="json"))
 
         def _run() -> None:
-            self._connection.execute(
-                """
-                INSERT INTO task_artifacts(provider, task_id, artifacts_json, created_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(provider, task_id) DO UPDATE SET
-                    artifacts_json = excluded.artifacts_json,
-                    created_at = excluded.created_at
-                """,
-                (provider, task_id, artifacts_json, now),
-            )
-            self._connection.commit()
-            count_row = self._connection.execute("SELECT COUNT(*) FROM task_artifacts").fetchone()
-            if count_row is not None and count_row[0] > self._max_size:
-                self._connection.execute(
+            with self._connection as db:
+                db.execute(
                     """
-                    DELETE FROM task_artifacts
-                    WHERE (provider, task_id) NOT IN (
-                        SELECT provider, task_id FROM task_artifacts
-                        ORDER BY created_at DESC LIMIT ?
-                    )
+                    INSERT INTO task_artifacts(provider, task_id, artifacts_json, created_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(provider, task_id) DO UPDATE SET
+                        artifacts_json = excluded.artifacts_json,
+                        created_at = excluded.created_at
                     """,
-                    (self._max_size,),
+                    (provider, task_id, artifacts_json, _utc_timestamp(datetime.now(UTC))),
                 )
-                self._connection.commit()
+                # Usually one overflow row. Read only that prefix of the age index,
+                # even after a restart with a much smaller capacity.
+                overflow = (
+                    db.execute("SELECT COUNT(*) FROM task_artifacts").fetchone()[0] - self._max_size
+                )
+                if overflow > 0:
+                    db.execute(
+                        """
+                        DELETE FROM task_artifacts WHERE rowid IN (
+                            SELECT rowid FROM task_artifacts ORDER BY created_at, rowid LIMIT ?
+                        )
+                        """,
+                        (overflow,),
+                    )
 
         await _run_locked(self._lock, _run)
-
-    async def pop(self, provider: str, task_id: str) -> dict[str, ArtifactRef | None] | None:
-        def _run() -> tuple[str, str] | None:
-            row = cast(
-                "tuple[str, str] | None",
-                self._connection.execute(
-                    """
-                    SELECT artifacts_json, created_at FROM task_artifacts
-                    WHERE provider = ? AND task_id = ?
-                    """,
-                    (provider, task_id),
-                ).fetchone(),
-            )
-            if row is not None:
-                self._connection.execute(
-                    "DELETE FROM task_artifacts WHERE provider = ? AND task_id = ?",
-                    (provider, task_id),
-                )
-                self._connection.commit()
-            return row
-
-        row = await _run_locked(self._lock, _run)
-        if row is None:
-            return None
-        created_at = datetime.fromisoformat(row[1])
-        if (datetime.now(UTC) - created_at).total_seconds() > self._ttl_seconds:
-            return None
-        return self._deserialize(row[0])
 
     async def clear(self) -> None:
-        def _run() -> None:
-            self._connection.execute("DELETE FROM task_artifacts")
-            self._connection.commit()
-
-        await _run_locked(self._lock, _run)
+        await self._write("DELETE FROM task_artifacts")
 
     async def prune_expired(self) -> int:
-        cutoff = (datetime.now(UTC) - timedelta(seconds=self._ttl_seconds)).isoformat()
-
-        def _run() -> int:
-            cursor = self._connection.execute(
-                "DELETE FROM task_artifacts WHERE created_at < ?",
-                (cutoff,),
-            )
-            self._connection.commit()
-            return cursor.rowcount if cursor.rowcount is not None else 0
-
-        return await _run_locked(self._lock, _run)
-
-    async def close(self) -> None:
-        await _run_locked(self._lock, self._connection.close)
-
-    @staticmethod
-    def _serialize(artifacts: dict[str, ArtifactRef | None]) -> str:
-        return json.dumps(
-            {k: v.model_dump(mode="json") if v is not None else None for k, v in artifacts.items()}
-        )
-
-    @staticmethod
-    def _deserialize(raw: str) -> dict[str, ArtifactRef | None]:
-        data = json.loads(raw)
-        return {
-            k: ArtifactRef.model_validate(v) if v is not None else None for k, v in data.items()
-        }
+        cutoff = _utc_timestamp(datetime.now(UTC) - timedelta(seconds=self._ttl_seconds))
+        return await self._write("DELETE FROM task_artifacts WHERE created_at < ?", cutoff)
 
 
 @dataclass(frozen=True, slots=True)
 class CostEstimate:
     product: str
     amount_usd: float
+
+
+@dataclass(slots=True)
+class VideoCharge:
+    """One Seedance quote. Fill in the task ID only when submission succeeds."""
+
+    model_id: str
+    rate_per_million: Decimal
+    task_id: str | None = field(default=None, repr=False)
+    has_video: bool | None = None
+    resolution: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.model_id or not self.valid_rate(self.rate_per_million):
+            raise ValueError("Video charges require a model and a finite nonnegative rate.")
+
+    @staticmethod
+    def valid_rate(rate: Decimal) -> bool:
+        return isinstance(rate, Decimal) and rate.is_finite() and rate >= 0 and math.isfinite(rate)
+
+
+@dataclass(frozen=True, slots=True)
+class VideoUsage:
+    """Completion usage for a successful provider task in one poll."""
+
+    task_id: str
+    model_id: str
+    completion_tokens: int
+    resolution: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -763,11 +755,25 @@ class BudgetExceededError(ValueError):
     """Raised before dispatch when a principal's daily budget is exhausted."""
 
 
-class BudgetLedger:
+@dataclass(slots=True)
+class _BudgetSnapshot:
+    """One owner/day, valid only while both SQLite change counters match."""
+
+    scope: tuple[str, str, str]
+    data_version: int
+    changes: int
+    amount: Decimal
+    exact: bool
+
+
+class BudgetLedger(_SQLiteStore):
     """SQLite-backed daily budget reservations for one server instance."""
 
     def __init__(self, database_path: Path, *, daily_limit_usd: float | None = None) -> None:
-        self._connection = _open_sqlite_connection(database_path)
+        if daily_limit_usd is not None:
+            self._validate_amount(daily_limit_usd)
+        super().__init__(database_path)
+        self._connection.execute("PRAGMA foreign_keys=ON")
         self._connection.execute(
             """
             CREATE TABLE IF NOT EXISTS budget_reservations (
@@ -781,45 +787,114 @@ class BudgetLedger:
             )
             """
         )
-        self._connection.commit()
+        # Keep settled links until the original charge ages out. Otherwise a
+        # duplicate task ID could be attached to a different reservation.
+        self._connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS budget_video_charges (
+                reservation_id INTEGER PRIMARY KEY REFERENCES budget_reservations(id)
+                    ON DELETE CASCADE,
+                task_id TEXT NOT NULL UNIQUE,
+                model_id TEXT NOT NULL,
+                rate_per_million TEXT NOT NULL,
+                has_video INTEGER CHECK(has_video IN (0, 1)),
+                resolution TEXT,
+                completion_tokens INTEGER CHECK(completion_tokens > 0)
+            )
+            """
+        )
+        if daily_limit_usd is not None:
+            # Cover both the sum and the exact calculation, grouping equal prices
+            # in index order without a temporary sort.
+            self._connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS budget_active_prices
+                ON budget_reservations(usage_date, principal_id, tenant_id, amount_usd, status)
+                WHERE status IN ('reserved', 'committed')
+                """
+            )
+            self._connection.execute("DROP INDEX IF EXISTS budget_active_day_owner")
         self._daily_limit_usd = daily_limit_usd
-        self._lock = asyncio.Lock()
+        self._snapshot: _BudgetSnapshot | None = None
+
+    @staticmethod
+    def _validate_amount(amount: float) -> None:
+        if not valid_usd_amount(amount):
+            raise ValueError("Budget amounts must be finite and non-negative.")
+
+    def _check_limit(self, day: str, owner: AuthContext, estimate: CostEstimate) -> Decimal | None:
+        limit = self._daily_limit_usd
+        if limit is None:
+            return None
+        db = self._connection
+        params = (day, owner.principal_id, owner.tenant_id)
+        # BEGIN IMMEDIATE excludes other writers while we check the version.
+        # data_version tracks other connections, total_changes tracks ours.
+        version = db.execute("PRAGMA data_version").fetchone()[0]
+        snapshot = self._snapshot
+        if (
+            snapshot is None
+            or snapshot.scope != params
+            or snapshot.data_version != version
+            or snapshot.changes != db.total_changes
+        ):
+            current = db.execute(
+                """
+                SELECT SUM(amount_usd) FROM budget_reservations
+                WHERE usage_date = ? AND principal_id = ? AND tenant_id = ?
+                  AND status IN ('reserved', 'committed')
+                """,
+                params,
+            ).fetchone()[0]
+            snapshot = self._snapshot = _BudgetSnapshot(
+                params, version, db.total_changes, Decimal(str(current or 0)), current is None
+            )
+
+        # Don't accumulate more float rounding. For close decisions, replace
+        # the initial SQL sum with an exact value from the prices in this transaction.
+        with localcontext(DecimalContext(prec=MAX_PREC)):
+            amount = Decimal(str(estimate.amount_usd))
+            total = snapshot.amount + amount
+            if not snapshot.exact and math.isclose(float(total), limit):
+                rows = db.execute(
+                    """
+                    SELECT amount_usd, COUNT(*) FROM budget_reservations
+                    WHERE usage_date = ? AND principal_id = ? AND tenant_id = ?
+                      AND status IN ('reserved', 'committed')
+                    GROUP BY amount_usd
+                    """,
+                    params,
+                )
+                snapshot.amount = sum(
+                    (Decimal(str(price)) * count for price, count in rows), Decimal(0)
+                )
+                snapshot.exact = True
+                total = snapshot.amount + amount
+            if total <= Decimal(str(limit)):
+                return total
+        BUDGET_REJECTIONS.labels(product=estimate.product).inc()
+        log_warning(
+            "budget_rejected",
+            product=estimate.product,
+            amount_usd=round(estimate.amount_usd, 6),
+            current_usd=round(float(snapshot.amount), 6),
+            daily_limit_usd=limit,
+            principal_id=owner.principal_id,
+        )
+        raise BudgetExceededError(f"Daily budget of ${limit:.2f} would be exceeded.")
 
     async def reserve(
         self,
         owner: AuthContext,
         estimate: CostEstimate,
     ) -> BudgetReservation:
-        usage_date = datetime.now(UTC).date()
+        self._validate_amount(estimate.amount_usd)
 
-        def _run() -> int:
+        def _run() -> BudgetReservation:
             with self._connection:
                 self._connection.execute("BEGIN IMMEDIATE")
-                row = self._connection.execute(
-                    """
-                    SELECT COALESCE(SUM(amount_usd), 0) FROM budget_reservations
-                    WHERE usage_date = ? AND principal_id = ? AND tenant_id = ?
-                      AND status IN ('reserved', 'committed')
-                    """,
-                    (usage_date.isoformat(), owner.principal_id, owner.tenant_id),
-                ).fetchone()
-                current = float(row[0]) if row is not None else 0.0
-                if (
-                    self._daily_limit_usd is not None
-                    and current + estimate.amount_usd > self._daily_limit_usd
-                ):
-                    BUDGET_REJECTIONS.labels(product=estimate.product).inc()
-                    log_warning(
-                        "budget_rejected",
-                        product=estimate.product,
-                        amount_usd=round(estimate.amount_usd, 6),
-                        current_usd=round(current, 6),
-                        daily_limit_usd=self._daily_limit_usd,
-                        principal_id=owner.principal_id,
-                    )
-                    raise BudgetExceededError(
-                        f"Daily budget of ${self._daily_limit_usd:.2f} would be exceeded."
-                    )
+                usage_date = datetime.now(UTC).date()
+                updated = self._check_limit(usage_date.isoformat(), owner, estimate)
                 cursor = self._connection.execute(
                     """
                     INSERT INTO budget_reservations(
@@ -834,20 +909,36 @@ class BudgetLedger:
                         estimate.amount_usd,
                     ),
                 )
-                if cursor.lastrowid is None:
+                if cursor.rowcount != 1 or cursor.lastrowid is None:
                     raise RuntimeError("Budget reservation did not return an ID.")
-                return cursor.lastrowid
+            # Publish only after commit. Count the one expected row, so any
+            # additional writes (including triggers) invalidate the snapshot.
+            # SQLite converts integers to REAL, which may round large integers.
+            if (
+                self._snapshot is not None
+                and updated is not None
+                and isinstance(estimate.amount_usd, float)
+            ):
+                self._snapshot.changes += 1
+                self._snapshot.amount = updated
+            return BudgetReservation(cursor.lastrowid, owner, estimate, usage_date)
 
-        reservation_id = await _run_locked(
-            self._lock, _run, on_cancel=lambda row_id: self._settle(row_id, "released")
+        return await _run_locked(
+            self._lock, _run, on_cancel=lambda held: self._settle(held.reservation_id, "released")
         )
-        return BudgetReservation(reservation_id, owner, estimate, usage_date)
 
     async def commit(
-        self, reservation: BudgetReservation, *, amount_usd: float | None = None
+        self,
+        reservation: BudgetReservation,
+        *,
+        amount_usd: float | None = None,
+        video_charge: VideoCharge | None = None,
     ) -> None:
+        if amount_usd is not None:
+            self._validate_amount(amount_usd)
         await _run_locked(
-            self._lock, lambda: self._settle(reservation.reservation_id, "committed", amount_usd)
+            self._lock,
+            lambda: self._settle(reservation.reservation_id, "committed", amount_usd, video_charge),
         )
 
     async def release(self, reservation: BudgetReservation) -> None:
@@ -858,9 +949,10 @@ class BudgetLedger:
         reservation_id: int,
         status: Literal["committed", "released"],
         amount_usd: float | None = None,
+        video_charge: VideoCharge | None = None,
     ) -> None:
         with self._connection:
-            self._connection.execute(
+            cursor = self._connection.execute(
                 """
                 UPDATE budget_reservations
                 SET status = ?, amount_usd = COALESCE(?, amount_usd)
@@ -868,22 +960,124 @@ class BudgetLedger:
                 """,
                 (status, amount_usd, reservation_id),
             )
+            changes = cursor.rowcount
+            if changes and video_charge and video_charge.task_id and amount_usd is None:
+                link = self._connection.execute(
+                    """
+                    INSERT INTO budget_video_charges(
+                        reservation_id, task_id, model_id, rate_per_million, has_video, resolution
+                    )
+                    SELECT id, ?, ?, ?, ?, ? FROM budget_reservations
+                    WHERE id = ? AND product = 'video' AND status = 'committed'
+                    ON CONFLICT(task_id) DO NOTHING
+                    """,
+                    (
+                        video_charge.task_id,
+                        video_charge.model_id,
+                        str(video_charge.rate_per_million),
+                        video_charge.has_video,
+                        video_charge.resolution,
+                        reservation_id,
+                    ),
+                )
+                # Linking an unchanged estimate has no monetary effect. Count
+                # just that insert so trigger writes still invalidate the cache.
+                changes += link.rowcount
+        # Only an unchanged estimate preserves the active balance. Releases,
+        # corrections and pruning invalidate it through total_changes.
+        if self._snapshot is not None and status == "committed" and amount_usd is None:
+            self._snapshot.changes += changes
 
-    async def prune(self, max_age_days: int) -> int:
-        cutoff = (datetime.now(UTC) - timedelta(days=max_age_days)).date().isoformat()
+    def _video_charge(self, owner: AuthContext, task_id: str, model_id: str) -> sqlite3.Row | None:
+        cursor = self._connection.cursor()
+        cursor.row_factory = sqlite3.Row
+        return cast(
+            "sqlite3.Row | None",
+            cursor.execute(
+                """
+                SELECT c.* FROM budget_video_charges AS c
+                JOIN budget_reservations AS r ON r.id = c.reservation_id
+                WHERE c.task_id = ? AND c.model_id = ?
+                  AND r.tenant_id = ? AND r.principal_id = ?
+                  AND r.product = 'video' AND r.status = 'committed'
+                """,
+                (task_id, model_id, owner.tenant_id, owner.principal_id),
+            ).fetchone(),
+        )
+
+    async def video_input_flag(
+        self, owner: AuthContext, *, task_id: str, model_id: str
+    ) -> bool | None:
+        """Recover a draft's input type without exposing other principals' history."""
+        row = await _run_locked(self._lock, lambda: self._video_charge(owner, task_id, model_id))
+        return None if row is None or row["has_video"] is None else bool(row["has_video"])
+
+    async def reconcile_video(
+        self,
+        owner: AuthContext,
+        *,
+        task_id: str,
+        model_id: str,
+        completion_tokens: int | None,
+        resolution: str | None = None,
+    ) -> bool:
+        """Settle the first valid successful usage against the original UTC day."""
+        if completion_tokens is None:
+            return False
+        usage = VideoUsage(task_id, model_id, completion_tokens, resolution)
+        return bool(await self.reconcile_videos(owner, [usage]))
+
+    async def reconcile_videos(self, owner: AuthContext, usage: Sequence[VideoUsage]) -> int:
+        """Apply the first valid count per task in one transaction. Return the number settled."""
+        valid = tuple(
+            item
+            for item in usage
+            if type(item.completion_tokens) is int and 0 < item.completion_tokens <= 2**53
+        )
+        if not valid:
+            return 0
 
         def _run() -> int:
-            cursor = self._connection.execute(
-                "DELETE FROM budget_reservations WHERE usage_date < ?",
-                (cutoff,),
-            )
-            self._connection.commit()
-            return cursor.rowcount if cursor.rowcount is not None else 0
+            settled = 0
+            with self._connection as db, localcontext(DecimalContext(prec=MAX_PREC)):
+                db.execute("BEGIN IMMEDIATE")
+                for item in valid:
+                    row = self._video_charge(owner, item.task_id, item.model_id)
+                    if row is None or row["completion_tokens"] is not None:
+                        continue
+                    if item.resolution is not None and row["resolution"] not in (
+                        None,
+                        item.resolution,
+                    ):
+                        continue
+                    # USD per million tokens is micro-dollars per token. Round each task once.
+                    try:
+                        rate = Decimal(row["rate_per_million"])
+                        if not VideoCharge.valid_rate(rate):
+                            continue
+                        amount = math.ceil(rate * item.completion_tokens) / 1_000_000
+                    except (DecimalException, OverflowError):
+                        log_warning("invalid_video_charge_rate")
+                        continue
+                    marked = db.execute(
+                        "UPDATE budget_video_charges SET completion_tokens = ? "
+                        "WHERE reservation_id = ? AND completion_tokens IS NULL",
+                        (item.completion_tokens, row["reservation_id"]),
+                    )
+                    updated = db.execute(
+                        "UPDATE budget_reservations SET amount_usd = ? WHERE id = ?",
+                        (amount, row["reservation_id"]),
+                    )
+                    if marked.rowcount != 1 or updated.rowcount != 1:
+                        raise RuntimeError("Video settlement could not be applied.")
+                    settled += 1
+            return settled
 
         return await _run_locked(self._lock, _run)
 
-    async def close(self) -> None:
-        await _run_locked(self._lock, self._connection.close)
+    async def prune(self, max_age_days: int) -> int:
+        cutoff = (datetime.now(UTC) - timedelta(days=max_age_days)).date().isoformat()
+        return await self._write("DELETE FROM budget_reservations WHERE usage_date < ?", cutoff)
 
 
 @dataclass(slots=True)
@@ -902,6 +1096,7 @@ class RuntimeServices:
 
 @dataclass(slots=True)
 class RuntimeState:
+    price_book: PriceBook = field(default_factory=PriceBook, kw_only=True)
     runtime: RuntimeServices | None = None
 
 
@@ -912,6 +1107,7 @@ def build_state_stores(
     """Build the state stores for the configured ``STATE_BACKEND``."""
     if settings.state_backend != "sqlite":
         raise ValueError(f"Unsupported STATE_BACKEND: {settings.state_backend}")
+    daily_limit = settings.daily_budget_limit
     log_warning(
         "single_instance_state_backend",
         backend=settings.state_backend,
@@ -920,7 +1116,7 @@ def build_state_stores(
     return (
         SQLiteTaskOwnershipStore(database_path),
         SQLiteObjectKeyOwnershipStore(database_path),
-        BudgetLedger(database_path, daily_limit_usd=settings.daily_budget_usd or None),
+        BudgetLedger(database_path, daily_limit_usd=daily_limit),
         SQLiteTaskArtifactCache(
             database_path,
             ttl_seconds=settings.persistence_cache_ttl_seconds,
@@ -1010,6 +1206,14 @@ def get_principal(ctx: Context) -> PrincipalContext:
     )
 
 
+async def claim_task(ctx: Context, provider: str, task_id: str) -> None:
+    """Bind an accepted task without replacing any existing principal's claim."""
+    owner = get_principal(ctx)
+    store = get_runtime(ctx).ownership_store
+    if not await store.claim(provider, task_id, owner):
+        await store.require_owner(provider, task_id, owner)
+
+
 @asynccontextmanager
 async def billed_provider_slot(
     ctx: Context,
@@ -1017,6 +1221,7 @@ async def billed_provider_slot(
     provider: ProviderKey,
     product: str,
     estimated_cost_usd: float,
+    video_charge: VideoCharge | None = None,
 ) -> AsyncIterator[Callable[[float], None]]:
     """Reserve budget and acquire shared limits around one billable call.
 
@@ -1031,6 +1236,8 @@ async def billed_provider_slot(
     """
     runtime = get_runtime(ctx)
     owner = get_principal(ctx)
+    if video_charge is not None and (provider != "modelark" or product != "video"):
+        raise ValueError("Only ModelArk video submissions can attach a video charge.")
     reservation = await runtime.budget_ledger.reserve(
         owner,
         CostEstimate(product=product, amount_usd=estimated_cost_usd),
@@ -1040,8 +1247,13 @@ async def billed_provider_slot(
 
     def record_cost(amount_usd: float) -> None:
         nonlocal measured_amount
-        if math.isfinite(amount_usd) and amount_usd >= 0:
+        if valid_usd_amount(amount_usd):
             measured_amount = amount_usd
+
+    def commit_estimate() -> Coroutine[Any, Any, None]:
+        if video_charge is not None and video_charge.task_id:
+            return runtime.budget_ledger.commit(reservation, video_charge=video_charge)
+        return runtime.budget_ledger.commit(reservation)
 
     try:
         async with runtime.provider_limiters.acquire(provider, owner):
@@ -1049,14 +1261,14 @@ async def billed_provider_slot(
             yield record_cost
     except ProviderError as exc:
         if exc.ambiguous_completion or exc.code == "TIMEOUT":
-            await _finish_budget_operation(runtime.budget_ledger.commit(reservation))
+            await _finish_budget_operation(commit_estimate())
         else:
             await _finish_budget_operation(runtime.budget_ledger.release(reservation))
         raise
     except asyncio.CancelledError:
         with suppress(Exception):
             if dispatched:
-                await _finish_budget_operation(runtime.budget_ledger.commit(reservation))
+                await _finish_budget_operation(commit_estimate())
             else:
                 await _finish_budget_operation(runtime.budget_ledger.release(reservation))
         raise
@@ -1065,7 +1277,7 @@ async def billed_provider_slot(
         raise
     else:
         if measured_amount is None:
-            await _finish_budget_operation(runtime.budget_ledger.commit(reservation))
+            await _finish_budget_operation(commit_estimate())
         else:
             await _finish_budget_operation(
                 runtime.budget_ledger.commit(reservation, amount_usd=measured_amount)
@@ -1087,6 +1299,14 @@ async def _finish_budget_operation(operation: Coroutine[Any, Any, None]) -> None
 
 async def _state_sweeper(runtime: RuntimeServices, settings: Settings) -> None:
     """Periodically sweep expired artifacts and prune aged state rows."""
+    operations: dict[str, Callable[[], Awaitable[int]]] = {
+        "ownership": lambda: runtime.ownership_store.prune(settings.state_prune_max_age_days),
+        "object_keys": lambda: runtime.object_key_ownership_store.prune(
+            settings.state_prune_max_age_days
+        ),
+        "budget": lambda: runtime.budget_ledger.prune(settings.state_prune_max_age_days),
+        "cache": lambda: runtime.task_artifact_cache.prune_expired(),
+    }
     while True:
         await asyncio.sleep(settings.artifact_sweep_interval_seconds)
         try:
@@ -1094,28 +1314,11 @@ async def _state_sweeper(runtime: RuntimeServices, settings: Settings) -> None:
             log_info("state_sweep_artifacts", deleted=deleted)
         except Exception as exc:
             log_warning("state_sweep_artifact_error", error=str(exc))
-        try:
-            pruned = await runtime.ownership_store.prune(settings.state_prune_max_age_days)
-            log_info("state_sweep_ownership", pruned=pruned)
-        except Exception as exc:
-            log_warning("state_sweep_ownership_error", error=str(exc))
-        try:
-            pruned = await runtime.object_key_ownership_store.prune(
-                settings.state_prune_max_age_days
-            )
-            log_info("state_sweep_object_keys", pruned=pruned)
-        except Exception as exc:
-            log_warning("state_sweep_object_keys_error", error=str(exc))
-        try:
-            pruned = await runtime.budget_ledger.prune(settings.state_prune_max_age_days)
-            log_info("state_sweep_budget", pruned=pruned)
-        except Exception as exc:
-            log_warning("state_sweep_budget_error", error=str(exc))
-        try:
-            pruned = await runtime.task_artifact_cache.prune_expired()
-            log_info("state_sweep_cache", pruned=pruned)
-        except Exception as exc:
-            log_warning("state_sweep_cache_error", error=str(exc))
+        for name, prune in operations.items():
+            try:
+                log_info(f"state_sweep_{name}", pruned=await prune())
+            except Exception as exc:
+                log_warning(f"state_sweep_{name}_error", error=str(exc))
 
 
 def build_lifespan(
@@ -1134,11 +1337,10 @@ def build_lifespan(
         if state is not None:
             state.runtime = runtime
         sweeper = asyncio.create_task(_state_sweeper(runtime, settings))
-        price_refresher = (
-            asyncio.create_task(run_price_refresher(settings))
-            if live_pricing_enabled(settings)
-            else None
-        )
+        price_refresher = None
+        if live_pricing_enabled(settings):
+            with use_price_book(state.price_book if state else PriceBook()):
+                price_refresher = asyncio.create_task(run_price_refresher(settings))
         try:
             yield {"runtime": runtime}
         finally:

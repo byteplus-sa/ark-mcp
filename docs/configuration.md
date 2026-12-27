@@ -24,7 +24,9 @@ client is missing tools and that warning is absent, look at
 |---|---|---|
 | `BYTEPLUS_MODELARK_API_KEY` | empty | Enables Seedream, Seedance, Seed Audio 1.5 and multimodal understanding; sent as Bearer auth |
 | `BYTEPLUS_SEED_SPEECH_API_KEY` | empty | Enables Seed Audio 1.0, Seed TTS 3.0 and speech-to-text; sent as `X-Api-Key` |
-| `BYTEPLUS_CV_API_KEY` | empty | BytePlus Vision AI Bearer key for OmniHuman; tools also need `BYTEPLUS_OMNIHUMAN_ENABLED=true` |
+| `BYTEPLUS_CV_API_KEY` | empty | Vision AI bearer mode for OmniHuman. Leave empty for signing. |
+| `BYTEPLUS_CV_ACCESS_KEY`, `BYTEPLUS_CV_SECRET_KEY` | empty | Dedicated Vision AI pair for signed requests to `cv.byteplusapi.com` |
+| `BYTEPLUS_CV_SESSION_TOKEN` | empty | Matching session token for temporary Vision AI signing credentials |
 | `BYTEPLUS_MODELARK_BASE_URL` | AP Southeast ModelArk URL | HTTPS data-plane base URL |
 | `BYTEPLUS_SEED_AUDIO_BASE_URL` | AP Southeast Seed Speech URL | Shared HTTPS service base URL for Seed Audio 1.0 and Seed TTS 3.0 |
 | `SEEDREAM_DEFAULT_MODEL` | `dola-seedream-5-5-261028` | Default image model/endpoint ID (Seedream 5.5; account authorization required) |
@@ -38,8 +40,8 @@ client is missing tools and that warning is absent, look at
 | `SEEDANCE_MODEL_BINDINGS` | empty | JSON list of `{model_id, family}` bindings |
 | `SEED_UNDERSTANDING_MODEL_BINDINGS` | empty | JSON list of `{model_id, family}` bindings |
 | `SEED_AUDIO_UNDERSTANDING_MODEL` | `seed-2-0-lite-260428` | Model/endpoint ID used by `seed_audio_understand`. Any ModelArk model that accepts Chat Completions `input_audio` parts with deep thinking works; change it when a newer audio-capable model ships |
-| `BYTEPLUS_OMNIHUMAN_ENABLED` | `false` | Feature flag for OmniHuman 2.0 (`omnihuman_*` tools); requires `BYTEPLUS_CV_API_KEY` |
-| `BYTEPLUS_CV_BASE_URL` | `https://openapi.cv.bytepluses.com` | HTTPS Vision AI base URL |
+| `BYTEPLUS_OMNIHUMAN_ENABLED` | `false` | Register `omnihuman_*` with exactly one [Vision AI credential set](api-keys.md#byteplus-vision-ai-omnihuman). Mixed or partial signing configuration fails startup. |
+| `BYTEPLUS_CV_BASE_URL` | `https://openapi.cv.bytepluses.com` | Vision AI HTTPS base URL for bearer mode only |
 | `BYTEPLUS_OMNIHUMAN_REQ_KEY` | `realman_avatar_picture_omni20_cv` | Service identifier sent as `req_key`; change only if BytePlus issues a new one |
 
 The recognized built-in IDs have known families. A custom ID must be bound
@@ -127,8 +129,11 @@ include both IDs. For a custom endpoint, use its exact ID and the matching famil
 | Seedance 2.6 Flash | `dreamina-seedance-2-6-flash-261215` | `seedance_2_6_flash` | 480p, 720p, 1080p |
 
 Both models default to 720p and accept 4–30 seconds or `-1` for automatic
-duration. Only regular 2.5 supports Draft mode. Verify account access
-separately from discovery and dry runs. See the [family limits](models.md#video-capabilities-videocapabilities).
+duration. Only regular 2.5 supports Draft mode. Both built-in 2.6 IDs support
+[resolution-specific estimates and settlement](runtime.md#seedance-pricing).
+A custom endpoint uses a flat family estimate unless overridden in code.
+Verify account access separately from discovery and dry runs.
+See the [family limits](models.md#video-capabilities-videocapabilities).
 
 A non-empty `SEEDANCE_MODEL_BINDINGS` replaces the automatic list. For
 example, to keep regular 2.5 as the default and expose just the two 2.6
@@ -152,8 +157,9 @@ current 2.5 model and family. There is no automatic alias or rerouting of old
 model IDs.
 
 Draft previews render at 480p. A final render uses 1080p by default. To render
-in 4K, pass `resolution="4k"` with the successful `draft_task_id`. Static
-video cost previews do not account for resolution or duration.
+in 4K, pass `resolution="4k"` with the successful `draft_task_id`. The budget
+tracks each step separately. Keep the Draft's ledger entry so the server
+can select the correct final rate for inputs with or without video.
 
 ### Seedance 2.5 Flash
 
@@ -171,8 +177,9 @@ SEEDANCE_MODEL_BINDINGS=[{"model_id":"dreamina-seedance-2-5-260628","family":"se
 
 To use a custom 2.5 Flash endpoint, bind its ID to `seedance_2_5_flash`. Listing
 the model does not prove provider activation or account entitlement. No new
-feature flag is required. Both 2.6 models and 2.5 Flash reuse the static
-2.5 per-task estimate. Actual token charges vary.
+feature flag is required. The built-in 2.5 Flash ID has its own token rates.
+Custom endpoints use a flat family estimate unless a task price is explicitly
+configured in code. See [Seedance pricing](runtime.md#seedance-pricing).
 
 Credentials are startup-only. If a provider key is absent, its tools are not
 registered. Provider base URLs must use HTTPS, include a hostname, and must
@@ -282,7 +289,7 @@ only the API key. See [assets.md](assets.md).
 | `BYTEPLUS_MODELARK_PROJECT_NAME` | `default` | Default project for groups and assets; must match the inference endpoint's project |
 | `BYTEPLUS_MODELARK_ASSETS_ALLOW_DELETE` | `false` | Registers the irreversible `ark_asset_delete` tool (assets and groups) |
 | `BYTEPLUS_MODELARK_ASSET_CREATE_QPM` | `3` | Client-side `CreateAsset` pacing; set to your tier (3 Entry, 120 Advanced, 300 Premium) |
-| `BYTEPLUS_MODELARK_ASSET_VERIFY_CALLBACK_URL` | empty | Default HTTPS redirect for real-person verification |
+| `BYTEPLUS_MODELARK_ASSET_VERIFY_CALLBACK_URL` | empty | Default HTTPS redirect for real-person verification, without embedded credentials |
 | `BYTEPLUS_MODELARK_ASSET_REFERENCE_MODE` | `off` | `asset://` handling for Seedream and Seed Audio 1.0. `off` rejects, `resolve` uses the temporary asset URL (experimental, needs AK/SK). |
 | `SEEDANCE_ASSET_PREFLIGHT` | `true` | With AK/SK, check `asset://` references with `GetAsset` before a billed Seedance submit |
 
@@ -368,9 +375,13 @@ S3-compatible storage.
 | `ARTIFACT_INLINE_FALLBACK_MAX_BYTES` | `8388608` (8 MiB) | When inline Seed Audio 1.0, Seed TTS, or Seedream `b64_json` output cannot be stored, return up to this decoded size as Base64 in `ArtifactRef.fallback_data`. `0` disables fallback. |
 | `PROVIDER_MAX_CONCURRENCY` | `5` | Process-wide slots per provider |
 | `PRINCIPAL_MAX_CONCURRENCY` | `3` | Shared slots across the whole team on authenticated HTTP; skipped in local mode |
-| `DAILY_BUDGET_USD` | `0` | Per-principal UTC daily estimate limit, team-wide on shared-key HTTP; zero records only |
+| `DAILY_BUDGET_USD` | `0` | Finite, nonnegative UTC daily estimate limit per principal, shared team-wide on shared-key HTTP. Numeric zero records only. |
 | `PERSISTENCE_CACHE_MAX_SIZE` | `10000` | Max cached provider task IDs in artifact-resolution cache |
 | `PERSISTENCE_CACHE_TTL_SECONDS` | `86400` | TTL for cached task-to-artifact mappings (seconds) |
+
+OmniHuman requires $21 of remaining budget per submission when a limit is
+configured. The server uses the maximum duration because a media URL does
+not establish the clip length. See [audio and avatar estimates](runtime.md#audio-transcription-and-avatars).
 
 Authenticated HTTP servers with ModelArk credentials and any regular
 `seedance_2_5` binding (including custom or non-default models) require
@@ -410,6 +421,7 @@ jobs should write files.** Path writing is stdio-only. See
 | `SEED_UNDERSTANDING_TIMEOUT_MS` | unset (uses `BYTEPLUS_REQUEST_TIMEOUT_MS`) | Request timeout for `seed_understand` and `seed_audio_understand` chat completions. Deep thinking is always on, so long analyses may need more than the general request timeout |
 | `FASTMCP_DOCKET_URL` | `memory://` | FastMCP background-task backend used by generation, transcription, upload, provider submission, understanding, and optional media-persistence calls; Redis can retain task state across restarts of the same single-replica deployment; it does not make SQLite state horizontally scalable |
 | `FASTMCP_TASKS_ENCRYPTION_KEY` | unset | Required for API-key-authenticated Redis task backends; use at least 32 random characters and keep the same key across restarts |
+| `FASTMCP_DOCKET_NAME` | unique per server for `memory://`, otherwise `fastmcp` | Servers and workers with the same queue name and URL can consume each other's tasks. Share only within one deployment and trust boundary. |
 | `FASTMCP_DOCKET_CONCURRENCY` | `10` | Maximum active background tasks per worker; provider/principal limits still apply |
 | `ARK_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` |
 

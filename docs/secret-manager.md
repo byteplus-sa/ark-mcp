@@ -35,7 +35,7 @@ never chat, shell history, Terraform or committed files. Store a JSON object:
 |---|---|---|
 | ModelArk | `BYTEPLUS_MODELARK_API_KEY` | Image/video generation and multimodal understanding |
 | Seed Speech | `BYTEPLUS_SEED_SPEECH_API_KEY` | Seed Audio, Seed TTS 3.0 and speech-to-text; no new bundle field |
-| Vision AI | `BYTEPLUS_CV_API_KEY` | Enabled OmniHuman avatar generation |
+| Vision AI | `BYTEPLUS_CV_API_KEY` | Enabled OmniHuman avatar generation, bearer mode only. Vision AI signing keys and session tokens are excluded. |
 
 Obtain dedicated deployment keys from the corresponding service, following
 [Provider Keys](api-keys.md). Secret Manager stores these keys; it does not

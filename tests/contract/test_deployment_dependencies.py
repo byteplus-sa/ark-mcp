@@ -9,12 +9,11 @@ from packaging.requirements import Requirement
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_declarative_seedream_inspector_dependency_matches_project_requirement() -> None:
+def test_declarative_seedream_inspector_dependencies_match_project_requirements() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())
     configuration = json.loads((ROOT / "fastmcp.json").read_text())
-    requirement = next(
-        value
-        for value in project["project"]["dependencies"]
-        if Requirement(value).name.lower() == "pillow"
-    )
-    assert requirement in configuration["environment"]["dependencies"]
+    requirements = {
+        Requirement(value).name.lower(): value for value in project["project"]["dependencies"]
+    }
+    for name in ("pyvips", "pyvips-binary"):
+        assert requirements[name] in configuration["environment"]["dependencies"]

@@ -21,6 +21,7 @@ from ark_mcp.observability.logger import info as log_info
 from ark_mcp.observability.metrics import record_background_job_submission
 from ark_mcp.runtime import get_principal
 from ark_mcp.security.tasks import require_mcp_task_owner
+from ark_mcp.tools._catalog import tool_annotations
 from ark_mcp.tools._task_execution import context_log
 
 
@@ -207,30 +208,10 @@ async def ark_job_cancel(
     return BackgroundJobCancelled(job_id=input.job_id)
 
 
-CAPABILITIES_TOOL_ANNOTATIONS = {
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": False,
-}
+CAPABILITIES_TOOL_ANNOTATIONS = tool_annotations(read_only=True, idempotent=True, open_world=False)
 
-SUBMIT_TOOL_ANNOTATIONS = {
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": False,
-    "openWorldHint": True,
-}
+SUBMIT_TOOL_ANNOTATIONS = tool_annotations()
 
-GET_TOOL_ANNOTATIONS = {
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": False,
-}
+GET_TOOL_ANNOTATIONS = tool_annotations(read_only=True, idempotent=True, open_world=False)
 
-CANCEL_TOOL_ANNOTATIONS = {
-    "readOnlyHint": False,
-    "destructiveHint": True,
-    "idempotentHint": False,
-    "openWorldHint": True,
-}
+CANCEL_TOOL_ANNOTATIONS = tool_annotations(destructive=True)

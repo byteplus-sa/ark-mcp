@@ -23,6 +23,7 @@ from ark_mcp.providers.vision_cv.schemas import OmniHumanTaskResult, OmniHumanTa
 from ark_mcp.runtime import get_principal, get_runtime
 from ark_mcp.security.auth_context import PrincipalContext
 from ark_mcp.security.media_policy import get_media_limits
+from ark_mcp.tools._catalog import tool_annotations
 from ark_mcp.tools._errors import provider_error_result
 from ark_mcp.tools._local_export import (
     local_export,
@@ -83,11 +84,14 @@ class OmniHumanTaskOutput(BaseModel):
     )
     source_url: str | None = Field(
         default=None,
-        description="Provider video URL for a succeeded task; valid about one hour.",
+        description="Temporary HTTPS video URL for a succeeded task. Persist promptly.",
     )
     source_expires_at: str | None = Field(
         default=None,
-        description="ISO-8601 estimate of when source_url expires (first poll plus one hour).",
+        description=(
+            "ISO-8601 expiry estimate, one hour after this successful poll. "
+            "Polling again does not guarantee a renewed URL."
+        ),
     )
     persistence: Persistence = Field(description="Artifact persistence outcome.")
     persistence_issue: ArtifactPersistenceIssue | None = Field(
@@ -248,9 +252,4 @@ async def omnihuman_get_task(
 
 
 # Not read-only: output_path can write local files.
-TOOL_ANNOTATIONS = {
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": True,
-}
+TOOL_ANNOTATIONS = tool_annotations(idempotent=True)

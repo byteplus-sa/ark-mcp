@@ -1,160 +1,210 @@
-"""Smoke test: S3 upload + presign + re-presign against a real bucket.
+"""Exercise the configured S3 gateway without submitting inference requests.
 
-Run: uv run python scripts/smoke_test_s3.py
+Run with an explicitly scoped test bucket and OBJECT_STORAGE_BACKEND=s3:
+    uv run python scripts/smoke_test_s3.py
+
+Requires versioning discovery, object HEAD/GET, conditional PUT and DELETE,
+and permission to verify absence. Versioned buckets also need version reads
+and deletes. Use an isolated bucket with test retention for interrupted runs.
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import sys
+from contextlib import closing
+from typing import Any
+from urllib.parse import urlsplit
+from uuid import uuid4
 
+from ark_mcp.config.env import Settings, get_settings
+from ark_mcp.providers.s3.client import S3Gateway
+
+# Initialize ark_mcp's TLS trust store before botocore captures SSLContext.
+# isort: split
+import boto3
 import httpx
+from botocore.config import Config
+from botocore.exceptions import ClientError
+from pyvips import Image
 
-from ark_mcp.config.env import get_settings
-from ark_mcp.providers.object_storage import make_object_storage_gateway
+
+class SmokeFailure(Exception):
+    """A fixed, safe diagnostic. Never echo provider errors or signed URLs."""
+
+
+def _client(settings: Settings) -> Any:
+    if settings.object_storage_backend != "s3" or not settings.has_s3:
+        raise SmokeFailure("Select the S3 backend and configure its test bucket.")
+    if not settings.s3_region.strip() or "s3_region" not in settings.model_fields_set:
+        raise SmokeFailure("Set S3_REGION explicitly.")
+    endpoint = settings.s3_endpoint or None
+    if endpoint:
+        url = urlsplit(endpoint)
+        local = url.scheme == "http" and url.hostname in {"127.0.0.1", "::1", "localhost"}
+        if (
+            (url.scheme != "https" and not local)
+            or not url.hostname
+            or url.username is not None
+            or url.query
+            or url.fragment
+        ):
+            raise SmokeFailure("Use an HTTPS S3 endpoint or local loopback test service.")
+    elif settings.s3_region != "us-east-1":
+        # Match S3Gateway. A global presigned URL can redirect to the bucket region.
+        endpoint = f"https://s3.{settings.s3_region}.amazonaws.com"
+    return boto3.client(
+        "s3",
+        aws_access_key_id=settings.s3_access_key,
+        aws_secret_access_key=settings.s3_secret_key,
+        region_name=settings.s3_region,
+        endpoint_url=endpoint,
+        config=Config(
+            signature_version="s3v4",
+            s3={"addressing_style": "path"} if settings.s3_endpoint else {},
+            ignore_configured_endpoint_urls=True,
+            retries={"total_max_attempts": 1},
+        ),
+    )
+
+
+def _head(client: Any, target: dict[str, str]) -> dict[str, Any] | None:
+    try:
+        result = client.head_object(**target)
+    except ClientError as exc:
+        meta = exc.response.get("ResponseMetadata", {})
+        if (
+            meta.get("HTTPStatusCode") == 404
+            and exc.response.get("Error", {}).get("Code")
+            in {"404", "NoSuchKey", "NoSuchVersion", "NotFound"}
+            and "x-amz-delete-marker" not in meta.get("HTTPHeaders", {})
+        ):
+            return None
+        raise
+    if not isinstance(result, dict):
+        raise SmokeFailure("Invalid object metadata. Cannot verify existence.")
+    return result
+
+
+class SmokeObject:
+    """Add create-only semantics and retain the PUT receipt the gateway discards."""
+
+    def __init__(self, client: Any, bucket: str, key: str) -> None:
+        self.client = client
+        self.generate_presigned_url = client.generate_presigned_url
+        self.target = {"Bucket": bucket, "Key": key}
+        self.marker = uuid4().hex
+        self.receipt: dict[str, Any] = {}
+
+    def put_object(self, **kwargs: Any) -> dict[str, Any]:
+        if any(kwargs.get(k) != v for k, v in self.target.items()):
+            raise SmokeFailure("Unexpected upload target.")
+        self.receipt = self.client.put_object(
+            **kwargs, IfNoneMatch="*", Metadata={"ark-smoke": self.marker}
+        )
+        return self.receipt
+
+    def cleanup(self, versioned: bool) -> None:
+        # A timed-out PUT may have committed. Only our independent marker can
+        # authorize reconciliation, even when the original response was lost.
+        target = self.target.copy()
+        if version := self.receipt.get("VersionId"):
+            target["VersionId"] = version
+        head = _head(self.client, target)
+        if head is None or head.get("Metadata", {}).get("ark-smoke") != self.marker:
+            raise SmokeFailure("Cannot confirm object ownership.")
+        observed = head.get("VersionId")
+        if (version and observed != version) or (versioned and not observed):
+            raise SmokeFailure("Cannot confirm exact object version.")
+        if observed:
+            target["VersionId"] = observed
+        etag = head.get("ETag")
+        if not etag or etag == "*" or self.receipt.get("ETag", etag) != etag:
+            raise SmokeFailure("Cannot confirm object ETag.")
+        self.client.delete_object(**target, IfMatch=etag)
+        if _head(self.client, target) is not None:
+            raise SmokeFailure("Object still exists after cleanup.")
+
+
+async def _check_download(http: httpx.AsyncClient, url: str, data: bytes, mime: str) -> None:
+    async with http.stream("GET", url) as response:
+        if response.status_code != 200 or response.headers.get("content-type") != mime:
+            raise SmokeFailure("Unexpected download status or media type.")
+        offset = 0
+        async for part in response.aiter_raw():
+            if data[offset : offset + len(part)] != part:
+                raise SmokeFailure("Downloaded content differs.")
+            offset += len(part)
+        if offset != len(data):
+            raise SmokeFailure("Incomplete download.")
+
+
+async def _roundtrip(
+    client: Any,
+    http: httpx.AsyncClient,
+    settings: Settings,
+    key: str,
+    data: bytes,
+    mime: str,
+    versioned: bool,
+) -> None:
+    obj = SmokeObject(client, settings.s3_bucket, key)
+    if await asyncio.to_thread(_head, client, obj.target) is not None:
+        raise SmokeFailure("Object already exists. No write attempted.")
+    gateway = S3Gateway(client=obj, bucket=settings.s3_bucket)
+    try:
+        write = asyncio.create_task(gateway.upload_bytes(key=key, data=data, mime_type=mime))
+        try:
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            # The gateway writes in a thread. Wait for it before checking ownership.
+            await write
+            raise
+        for ttl in (60, 120):
+            url = await gateway.presign_get(key=key, expires=ttl)
+            await _check_download(http, url, data, mime)
+    finally:
+        await gateway.close()
+        try:
+            await asyncio.to_thread(obj.cleanup, versioned)
+        except Exception:
+            print(f"Cleanup unverified. Reconcile only this test key: {key}", file=sys.stderr)
+            raise
 
 
 async def main() -> int:
-    settings = get_settings()
-
-    print(f"Backend: {settings.object_storage_backend}")
-    print(f"S3 configured: {settings.has_s3}")
-    print(f"Bucket: {settings.s3_bucket}")
-    print(f"Region: {settings.s3_region}")
-    print(f"Presign TTL: {settings.s3_presign_ttl_seconds}s")
-    print(f"Endpoint: {settings.s3_endpoint or '(native AWS)'}")
-
-    if not settings.has_s3:
-        print("\nERROR: S3 is not configured. Check .env.")
-        return 1
-
-    gateway = make_object_storage_gateway(settings)
-    print(f"\nGateway: {type(gateway).__name__}")
-
-    test_key = "references/image/smoke-test-upload"
-    test_data = b"ModelArk MCP S3 smoke test - this is a placeholder image."
-    test_mime = "image/png"
-
     try:
-        # Step 1: Upload
-        print("\n--- Step 1: Upload ---")
-        await gateway.upload_bytes(key=test_key, data=test_data, mime_type=test_mime)
-        print(f"Uploaded {len(test_data)} bytes to key: {test_key}")
-
-        # Step 2: Presign (simulates media_upload)
-        print("\n--- Step 2: Presign (simulates media_upload) ---")
-        url1 = await gateway.presign_get(key=test_key)
-        print(f"Presigned URL (first 80 chars): {url1[:80]}...")
-
-        # Step 3: Verify URL works — fetch the object
-        print("\n--- Step 3: Verify presigned URL works ---")
-        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-            resp = await client.get(url1)
-        print(f"HTTP status: {resp.status_code}")
-        print(f"Content-Type: {resp.headers.get('content-type')}")
-        print(f"Content matches: {resp.content == test_data}")
-        if resp.status_code != 200:
-            print(f"ERROR: Expected 200, got {resp.status_code}")
-            print(f"Response body: {resp.text[:200]}")
-            return 1
-
-        # Step 4: Re-presign (simulates media_presign)
-        print("\n--- Step 4: Re-presign (simulates media_presign) ---")
-        url2 = await gateway.presign_get(key=test_key)
-        print(f"Fresh presigned URL (first 80 chars): {url2[:80]}...")
-
-        # Step 5: Verify the fresh URL also works
-        print("\n--- Step 5: Verify re-presigned URL works ---")
-        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-            resp2 = await client.get(url2)
-        print(f"HTTP status: {resp2.status_code}")
-        print(f"Content matches: {resp2.content == test_data}")
-
-        # Step 6: URLs should be different (different expiry/signature)
-        print("\n--- Step 6: URL uniqueness ---")
-        print(f"URLs differ: {url1 != url2}")
-
-        # Step 7: Seedance can fetch the URL as a video reference
-        print("\n--- Step 7: Seedance reference URL fetch check ---")
-        # Seedance fetches reference URLs server-side; simulate the same fetch
-        # BytePlus would do against the presigned URL.
-        # Upload a small fake video instead of image for this step.
-        video_key = "references/video/smoke-test-video"
-        video_data = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
-        video_mime = "video/mp4"
-
-        print("Uploading a small fake video reference...")
-        await gateway.upload_bytes(key=video_key, data=video_data, mime_type=video_mime)
-        video_url = await gateway.presign_get(key=video_key)
-        print(f"Video presigned URL (first 80 chars): {video_url[:80]}...")
-
-        # Verify BytePlus can fetch it (same as Seedance would)
-        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-            resp_video = await client.get(video_url)
-        print(f"Video fetch HTTP status: {resp_video.status_code}")
-        print(f"Video content matches: {resp_video.content == video_data}")
-        if resp_video.status_code != 200:
-            print("ERROR: BytePlus would fail to fetch this reference URL.")
-            return 1
-
-        # Step 8: Create an actual Seedance task using the S3 presigned URL
-        print("\n--- Step 8: Create Seedance task with S3 video reference ---")
-        from ark_mcp.providers.modelark.client import ModelArkGateway
-        from ark_mcp.providers.modelark.generation_tasks import GenerationTaskService
-        from ark_mcp.providers.modelark.schemas import (
-            SeedanceContentItem,
-            SeedanceCreateProviderRequest,
-        )
-        from ark_mcp.providers.modelark.seedance import SeedanceService
-
-        gateway_modelark = ModelArkGateway()
-        service = SeedanceService(gateway=gateway_modelark)
-
-        request = SeedanceCreateProviderRequest(
-            model=settings.seedance_default_model,
-            content=[
-                SeedanceContentItem(type="text", text="A quick smoke test video"),
-                SeedanceContentItem(
-                    type="video_url", video_url={"url": video_url}, role="reference_video"
-                ),
-            ],
-            resolution="480p",
-            duration=4,
-        )
-
-        task_id, req_id = await service.create_task(request)
-        print(f"Task ID: {task_id}")
-        print(f"Request ID: {req_id}")
-
-        import time
-
-        print("Waiting 5s for task to be queued...")
-        time.sleep(5)
-
-        task, _ = await GenerationTaskService(gateway=gateway_modelark).get_task(task_id)
-        print(f"Task status: {task.status}")
-        if task.status == "failed":
-            print(f"Task failed: {task.error}")
-        elif task.status == "succeeded":
-            print("Task succeeded! Video URL available.")
-        else:
-            print(f"Task is still {task.status} — accepted the S3 URL as reference.")
-
-        print("Seedance accepted the S3 presigned URL as a video reference.")
-
-        print("\n=== ALL CHECKS PASSED ===")
-        return 0
-
-    except Exception as exc:
-        print(f"\nERROR: {exc}")
-        import traceback
-
-        traceback.print_exc()
+        settings = get_settings()
+        with closing(_client(settings)) as client:
+            policy = await asyncio.to_thread(
+                client.get_bucket_versioning, Bucket=settings.s3_bucket
+            )
+            if (
+                policy.get("Status") not in (None, "Enabled", "Suspended")
+                or policy.get("MFADelete") == "Enabled"
+            ):
+                raise SmokeFailure("Bucket requires unsupported version cleanup.")
+            run = uuid4()
+            png = Image.new_from_memory(run.bytes, 2, 2, 4, "uchar").pngsave_buffer()
+            # Container header only. This exercises storage MIME handling, never inference.
+            video = b"\x00\x00\x00\x14ftypmp42\x00\x00\x00\x00mp42\x00\x00\x00\x18free" + run.bytes
+            async with httpx.AsyncClient(timeout=30, follow_redirects=False) as http:
+                for mime, payload in (("image/png", png), ("video/mp4", video)):
+                    key = f"references/smoke-{run.hex}/{mime.split('/')[0]}/{uuid4()}"
+                    await _roundtrip(
+                        client, http, settings, key, payload, mime, bool(policy.get("Status"))
+                    )
+    except SmokeFailure as exc:
+        print(f"S3 smoke failed. {exc}", file=sys.stderr)
         return 1
-    finally:
-        await gateway.close()
-        print("\nGateway closed.")
+    except Exception as exc:
+        print(f"S3 smoke failed ({type(exc).__name__}).", file=sys.stderr)
+        return 1
+    print("S3 smoke passed. Two uploads, four verified downloads and both objects removed.")
+    return 0
 
 
 if __name__ == "__main__":
+    argparse.ArgumentParser(description=__doc__).parse_args()
     sys.exit(asyncio.run(main()))

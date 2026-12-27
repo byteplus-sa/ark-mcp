@@ -14,10 +14,12 @@ from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
+from jsonschema import Draft202012Validator
 
 from ark_mcp.background_jobs import BACKGROUND_TOOL_SPECS
 from ark_mcp.config.env import Settings, get_settings
 from ark_mcp.server import create_server
+from ark_mcp.tools.seedance_create_task import SeedanceCreateTaskInput
 
 
 @pytest.fixture
@@ -383,6 +385,41 @@ class TestToolAnnotations:
 class TestInputSchemas:
     """Verify inputSchema is auto-generated for each tool."""
 
+    @pytest.mark.parametrize("field", ["images", "videos", "audios"])
+    async def test_seedance_reference_shorthands_match_runtime(
+        self, configured_server: None, field: str
+    ) -> None:
+        tools = await configured_server.mcp.list_tools()
+        tool = next(t for t in tools if t.name == "seedance_create_task")
+        schema = Draft202012Validator(tool.parameters)
+        for url in ("asset://asset-demo", "https://example.com/media"):
+            for ref in (url, {"url": url}, {"kind": "url", "url": url}):
+                payload = {field: [ref]}
+                schema.validate({"input": payload})
+                request = SeedanceCreateTaskInput.model_validate(payload)
+                assert getattr(request, field)[0].url == url
+        for invalid in ("", {}, 1, {"kind": "file", "url": "asset://asset-demo"}):
+            assert not schema.is_valid({"input": {field: [invalid]}})
+
+    @pytest.mark.parametrize("field", ["images", "audios"])
+    async def test_seedance_shorthand_does_not_replace_explicit_inline_references(
+        self, configured_server: None, field: str
+    ) -> None:
+        tools = await configured_server.mcp.list_tools()
+        tool = next(t for t in tools if t.name == "seedance_create_task")
+        schema = Draft202012Validator(tool.parameters)
+        inline = {"kind": "base64", "data": "YWJj"}
+        url = {"url": "asset://asset-demo"}
+        payload = {field: [inline, url]}
+        schema.validate({"input": payload})
+        # Clients may send explicit nulls for the unused fields in a round trip.
+        normalized = SeedanceCreateTaskInput.model_validate(payload).model_dump(mode="json")
+        schema.validate({"input": normalized})
+        for invalid in ({"url": None}, {"url": ""}, {"data": "YWJj"}, {**url, "data": "YWJj"}):
+            assert not schema.is_valid({"input": {field: [invalid]}})
+            with pytest.raises(ValueError):
+                SeedanceCreateTaskInput.model_validate({field: [invalid]})
+
     async def test_seed_audio_input_schema(self, configured_server: None) -> None:
         server = configured_server
         tools = await server.mcp.list_tools()
@@ -473,6 +510,19 @@ class TestInputSchemas:
         schema = tool.parameters
         assert schema is not None
         assert "properties" in schema
+
+        # Ajv strictRequired rejects the entire tool if a branch requires a
+        # property it never declares, even when its parent declares that field.
+        def check_required(node: object) -> None:
+            if isinstance(node, dict):
+                assert set(node.get("required", ())) <= node.get("properties", {}).keys()
+                for child in node.values():
+                    check_required(child)
+            elif isinstance(node, list):
+                for child in node:
+                    check_required(child)
+
+        check_required(schema)
 
     async def test_gen_task_get_input_schema(self, configured_server: None) -> None:
         tools = await configured_server.mcp.list_tools()

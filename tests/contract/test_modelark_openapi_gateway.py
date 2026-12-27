@@ -173,3 +173,96 @@ async def test_throttle_code_is_retryable() -> None:
     assert info.value.error.retryable is True
     assert info.value.error.ambiguous_completion is False
     assert info.value.error.retry_after_seconds == 2.0
+
+
+@pytest.mark.parametrize("source", ["access", "token", "signature", "media"])
+@respx.mock
+async def test_openapi_errors_keep_signed_material_out_of_diagnostics(
+    source: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def rejected(request: httpx.Request) -> httpx.Response:
+        auth = request.headers["Authorization"]
+        marker = {
+            "access": auth.partition("Credential=")[2].partition("/")[0],
+            "token": request.headers["X-Security-Token"],
+            "signature": auth.partition("Signature=")[2],
+            "media": "https://storage.example.test/private?signature=private-output",
+        }[source]
+        seen.append(marker)
+        body = _envelope("GetAsset", error={"Code": marker, "Message": f"Denied {marker}"})
+        body["ResponseMetadata"]["RequestId"] = marker
+        return httpx.Response(403, json=body, headers={"X-Tt-Logid": marker})
+
+    seen: list[str] = []
+    respx.post(f"{BASE}/").mock(side_effect=rejected)
+    gateway = _gateway(token="synthetic-session")
+    try:
+        with pytest.raises(ProviderError) as caught:
+            await gateway.call("GetAsset", {})
+    finally:
+        await gateway.close()
+    error = caught.value
+    assert seen and seen[0]
+    assert error.http_status == 403 and not error.retryable
+    assert error.request_id is None and error.code is None
+    assert seen[0] not in error.error.model_dump_json()
+    assert seen[0] not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "status,body",
+    [
+        (200, {}),
+        (200, {"Result": "unreadable"}),
+        (200, {"ResponseMetadata": {"Error": {"unexpected": True}}}),
+        (200, {"Result": {}, "ResponseMetadata": {"Action": "GetAsset"}}),
+        (200, {"Result": {}, "ResponseMetadata": {"Error": {"Message": {"field": "value"}}}}),
+        (200, {"ResponseMetadata": {"RequestId": " "}}),
+        (200, {"Result": {"Error": {"Code": "Rejected"}}}),
+        (200, _envelope("GetAsset", error={"Code": "Throttling"})),
+        (302, _envelope("DeleteAsset", error={"Code": "Throttling"})),
+        (302, {"Result": {}}),
+    ],
+)
+@respx.mock
+async def test_delete_does_not_confirm_an_unrecognized_response(status: int, body: dict) -> None:
+    route = respx.post(f"{BASE}/").respond(status, json=body)
+    gateway = _gateway()
+    try:
+        with pytest.raises(ProviderError) as caught:
+            await gateway.call("DeleteAsset", {"Id": "asset-1"})
+    finally:
+        await gateway.close()
+    assert route.call_count == 1
+    assert caught.value.ambiguous_completion and not caught.value.safe_to_retry
+
+
+@pytest.mark.parametrize("action", ["DeleteAssetGroup", "UpdateAsset"])
+@respx.mock
+async def test_openapi_accepts_metadata_only_acknowledgement(action: str) -> None:
+    respx.post(f"{BASE}/").respond(200, json=_envelope(action))
+    gateway = _gateway()
+    try:
+        assert await gateway.call(action, {"Id": "test-id"}) == {}
+    finally:
+        await gateway.close()
+
+
+@respx.mock
+async def test_verification_errors_cannot_echo_the_submitted_token(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    marker = "private-session-marker"
+    action = "GetVisualValidateResult"
+    body = _envelope(action, error={"Code": marker, "Message": f"Unknown {marker}"})
+    body["ResponseMetadata"]["RequestId"] = marker
+    respx.post(f"{BASE}/").respond(404, json=body, headers={"X-Tt-Logid": marker})
+    gateway = _gateway()
+    try:
+        with pytest.raises(ProviderError) as caught:
+            await gateway.call(action, {"BytedToken": marker})
+    finally:
+        await gateway.close()
+    assert caught.value.http_status == 404
+    assert marker not in caught.value.error.model_dump_json()
+    assert marker not in capsys.readouterr().err

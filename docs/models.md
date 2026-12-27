@@ -140,9 +140,9 @@ The server checks output resolution against the selected family, including for c
 
 **Seedance 2.5 and 2.6** accept 4–30 seconds or `-1` for automatic duration.
 The server accepts up to 30 images, 10 videos and 10 audio clips for regular
-models, or 10 images, 5 videos and 5 audio clips for Flash. It accepts audio
-as the only media input, `auto`, `reference`, `edit` or `extend` as task types,
-and `mp4` or `mov` as output formats.
+models, or 10 images, 5 videos and 5 audio clips for Flash (20 total).
+Both generations accept audio as the only media input, `auto`, `reference`,
+`edit` or `extend` as task types, and `mp4` or `mov` as output formats.
 
 **Both 2.6 models default to 720p.** The [create-task API](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/create-video-generation-task-api)
 also supports 480p for 2.6 Flash as an ordinary generation. The
@@ -158,13 +158,21 @@ Discovery reports the default final resolution as `draft_final_resolution`
 (`["1080p", "4k"]`). Models without Draft support report `null` and
 `[]`, respectively. Drafts created at or after **2026-10-28 10:00 UTC+8**
 (02:00 UTC) are valid for **14 days**. Earlier Drafts retain **seven days**.
-Missing or unparsable creation timestamps leave the expiry decision to the
-provider.
+The server checks the provider's creation timestamp. If it is missing or
+unparsable, the provider decides whether the Draft has expired.
 
 The [Seedance 2.6 model page](https://ai.byteplus.com/ark/region:ap-southeast-1/model/detail?name=dreamina-seedance-2-6)
 and [2.6 and 2.5 tutorial](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/seedance-2-5-and-2-6)
 (checked 2026-12-20) document 4K on both regular models and 4K Draft finals
 on regular 2.5.
+
+No extra model or feature flag is needed for 4K. Custom endpoints use the
+limits of their bound family. See also the [Seedance 2.5 Draft tutorial](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/seedance-2-5).
+
+Dry runs return the redacted request and a [cost estimate](runtime.md#seedance-pricing).
+They may look up a Draft or check assets, but never submit a generation task.
+Both built-in 2.6 models support token-based estimates and settlement.
+2.6 Flash has separate rates for 480p, 720p and 1080p.
 
 **Every Seedance model is called through one tool, `seedance_create_task`.**
 Its input schema advertises the widest limits; at runtime the tool checks the
@@ -254,8 +262,9 @@ See [audio understanding](tools.md#seed_audio_understand).
 
 `ark_list_models` also returns cached account-specific pricing when AK/SK
 enables the background pricing refresher. Unavailable or stale rates are null.
-Image and understanding estimates use recognized fresh catalog units;
-custom endpoint IDs without a catalog match retain built-in estimates.
+Image, understanding and [eligible Seedance estimates](runtime.md#seedance-pricing)
+use recognized fresh catalog units. Custom Seedance endpoint IDs use fixed
+per-task estimates even when bound to a known family.
 
 ## Environment variables
 
@@ -333,10 +342,9 @@ without `MCP_AUTH_MODE=api_key`.
 
 ## What the registry does not do
 
-- It is **not a cost table.** Cost estimation (see
-  [runtime.md](runtime.md#cost-estimation-tools_costpy)) is per product and
-  per variation; video families select a static per-task fallback, not a
-  resolution-, duration-, or token-based provider quote.
+- [Seedance pricing](runtime.md#seedance-pricing) is separate from capability
+  validation. Exact model IDs and input settings determine the estimate.
+  The family alone supplies only a flat fallback.
 - It does **not** infer size or ratio limits for families without configured bounds.
 - It does **not** call the provider — it is a local, pre-flight validation
   layer built entirely from configuration.

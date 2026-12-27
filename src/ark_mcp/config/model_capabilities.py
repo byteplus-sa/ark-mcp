@@ -22,6 +22,8 @@ from typing import TYPE_CHECKING, Any, Final
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from ark_mcp.config.env import Settings
+
 from ark_mcp.config.env import (
     SeedanceFamily,
     SeedreamFamily,
@@ -187,9 +189,8 @@ class UnderstandingCapabilities:
     response_formats: tuple[str, ...] = ("text", "json_object", "json_schema")
 
 
-def _seedream_capabilities() -> dict[str, ImageCapabilities]:
+def _seedream_capabilities(settings: Settings) -> dict[str, ImageCapabilities]:
     """Build the Seedream capability registry from configured model IDs."""
-    settings = get_settings()
     capabilities: dict[str, ImageCapabilities] = {}
     for binding in settings.seedream_model_bindings:
         if binding.family is SeedreamFamily.SEEDREAM_5_5:
@@ -260,10 +261,10 @@ _SEEDANCE_2_0_FAMILIES = {
 }
 
 
-def _seedance_capabilities() -> dict[str, VideoCapabilities]:
+def _seedance_capabilities(settings: Settings) -> dict[str, VideoCapabilities]:
     """Build the Seedance capability registry from configured model IDs."""
     capabilities: dict[str, VideoCapabilities] = {}
-    for binding in get_settings().seedance_model_bindings:
+    for binding in settings.seedance_model_bindings:
         family = binding.family
         legacy = _SEEDANCE_2_0_FAMILIES.get(family)
         is_flash = family in (SeedanceFamily.SEEDANCE_2_5_FLASH, SeedanceFamily.SEEDANCE_2_6_FLASH)
@@ -295,9 +296,8 @@ def _seedance_capabilities() -> dict[str, VideoCapabilities]:
     return capabilities
 
 
-def _seed_understanding_capabilities() -> dict[str, UnderstandingCapabilities]:
+def _seed_understanding_capabilities(settings: Settings) -> dict[str, UnderstandingCapabilities]:
     """Build the Seed 2.1 understanding capability registry from configured model IDs."""
-    settings = get_settings()
     capabilities: dict[str, UnderstandingCapabilities] = {}
     for binding in settings.seed_understanding_model_bindings:
         if binding.family is SeedUnderstandingFamily.PRO:
@@ -325,17 +325,22 @@ def _seed_understanding_capabilities() -> dict[str, UnderstandingCapabilities]:
 class CapabilityRegistry:
     """Registry of model capabilities, keyed by configured model ID."""
 
-    def __init__(self) -> None:
-        self._image_caps: dict[str, ImageCapabilities] = _seedream_capabilities()
-        self._video_caps: dict[str, VideoCapabilities] = _seedance_capabilities()
+    def __init__(self, settings: Settings | None = None) -> None:
+        settings = settings or get_settings()
+        self._image_default = settings.seedream_default_model
+        self._video_default = settings.seedance_default_model
+        self._understanding_default = settings.seed_understanding_default_model
+        self._audio_default = settings.seed_audio_understanding_model
+        self._image_caps: dict[str, ImageCapabilities] = _seedream_capabilities(settings)
+        self._video_caps: dict[str, VideoCapabilities] = _seedance_capabilities(settings)
         self._understanding_caps: dict[str, UnderstandingCapabilities] = (
-            _seed_understanding_capabilities()
+            _seed_understanding_capabilities(settings)
         )
 
     def get_image_capabilities(self, model_id: str | None = None) -> ImageCapabilities:
         """Return image capabilities for the given model or the default."""
         if model_id is None:
-            return self._image_caps[get_settings().seedream_default_model]
+            return self._image_caps[self._image_default]
         if model_id not in self._image_caps:
             raise ValueError(
                 f"Model '{model_id}' is not in the configured capability "
@@ -346,7 +351,7 @@ class CapabilityRegistry:
     def get_video_capabilities(self, model_id: str | None = None) -> VideoCapabilities:
         """Return video capabilities for the given model or the default."""
         if model_id is None:
-            return self._video_caps[get_settings().seedance_default_model]
+            return self._video_caps[self._video_default]
         if model_id not in self._video_caps:
             raise ValueError(
                 f"Model '{model_id}' is not in the configured capability "
@@ -367,7 +372,7 @@ class CapabilityRegistry:
     ) -> UnderstandingCapabilities:
         """Return understanding capabilities for the given model or the default."""
         if model_id is None:
-            return self._understanding_caps[get_settings().seed_understanding_default_model]
+            return self._understanding_caps[self._understanding_default]
         if model_id not in self._understanding_caps:
             raise ValueError(
                 f"Model '{model_id}' is not in the configured understanding capability "
@@ -381,12 +386,12 @@ class CapabilityRegistry:
 
     def resolve_video_model(self, requested: str | None) -> VideoCapabilities:
         """Return capabilities for an exact configured video model ID, or the default."""
-        default = get_settings().seedance_default_model
+        default = self._video_default
         return _resolve_exact(self._video_caps, requested, default, kind="video")
 
     def resolve_image_model(self, requested: str | None) -> ImageCapabilities:
         """Return capabilities for an exact configured image model ID, or the default."""
-        default = get_settings().seedream_default_model
+        default = self._image_default
         return _resolve_exact(self._image_caps, requested, default, kind="image")
 
     def resolve_understanding_model(
@@ -397,12 +402,7 @@ class CapabilityRegistry:
         Requests with audio default to the audio-understanding binding; all
         other requests default to the Seed 2.1 default model.
         """
-        settings = get_settings()
-        default = (
-            settings.seed_audio_understanding_model
-            if has_audio
-            else settings.seed_understanding_default_model
-        )
+        default = self._audio_default if has_audio else self._understanding_default
         return _resolve_exact(self._understanding_caps, requested, default, kind="understanding")
 
     def resolve_task_model(self, model_id: str) -> VideoCapabilities | None:
@@ -500,22 +500,16 @@ def _closest_model_id(requested: str, configured: list[str]) -> str | None:
     return normalized[matches[0]] if matches else None
 
 
-_registry: CapabilityRegistry | None = None
-
-
 def get_capability_registry() -> CapabilityRegistry:
-    """Return the cached capability registry."""
-    global _registry
-    if _registry is None:
-        _registry = CapabilityRegistry()
-    return _registry
+    """Return the cached registry for the current settings."""
+    return get_settings().capabilities
 
 
 def refresh_capability_registry() -> CapabilityRegistry:
-    """Force-rebuild the capability registry (e.g. after config change)."""
-    global _registry
-    _registry = CapabilityRegistry()
-    return _registry
+    """Force a rebuild after modifying bindings in place."""
+    settings = get_settings()
+    settings.__dict__.pop("capabilities", None)
+    return settings.capabilities
 
 
 def to_dict(obj: Any) -> dict[str, Any]:

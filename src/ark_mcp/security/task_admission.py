@@ -42,6 +42,10 @@ class _RedisLengthCommands(Protocol):
 def _json_size(value: object) -> int:
     """Count the exact default JSON byte size without copying large strings."""
     if isinstance(value, str):
+        # Unescaped printable ASCII (including ordinary Base64) needs just
+        # two quotes. isascii alone would miss control characters and DEL.
+        if value.isascii() and '"' not in value and "\\" not in value and value.isprintable():
+            return len(value) + 2
         # FastMCP stores JSON with ensure_ascii=True. Escaping is independent
         # for each Unicode code point, so quotes are the only chunk overhead.
         return 2 + sum(
@@ -52,11 +56,21 @@ def _json_size(value: object) -> int:
         return (
             2
             + 2 * max(0, len(value) - 1)
-            + sum(_json_size(key) + 2 + _json_size(item) for key, item in value.items())
+            + sum(_json_key_size(key) + 2 + _json_size(item) for key, item in value.items())
         )
     if isinstance(value, (list, tuple)):
         return 2 + 2 * max(0, len(value) - 1) + sum(_json_size(item) for item in value)
     return len(json.dumps(value))
+
+
+def _json_key_size(key: object) -> int:
+    if isinstance(key, str):
+        return _json_size(key)
+    # Python callers can supply scalar keys. JSON quotes their serialized
+    # forms even for numbers, booleans and null. Reject unsupported key types.
+    if key is None or isinstance(key, (bool, int, float)):
+        return len(json.dumps(key)) + 2
+    raise TypeError("Invalid JSON object key")
 
 
 async def _string_size(redis: RedisClient, key: str, *, memory_backend: bool) -> int:

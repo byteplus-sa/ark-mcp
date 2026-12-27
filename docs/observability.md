@@ -68,7 +68,8 @@ avoid passing these fields in the first place.
 
 Nine metrics total — 6 Counters + 3 Histograms. **There are no Gauges.**
 Label cardinality is intentionally bounded (no tenant, model, URL, or request
-labels). All Histograms use the `prometheus_client` default buckets
+labels). Requests for tool names outside the catalog share the fixed
+`tool="unknown"` label. All Histograms use the `prometheus_client` default buckets
 `(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, +Inf)` seconds.
 
 | Metric | Type | Labels | What it measures | Label values |

@@ -13,10 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
 import time
 from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 from typing import Any, ClassVar, cast
 
 import httpx
@@ -24,25 +22,17 @@ import httpx
 from ark_mcp.config.env import Settings, get_settings
 from ark_mcp.domain.errors import NormalizedProviderError, ProviderError, ProviderName
 from ark_mcp.observability.logger import error as log_error
-from ark_mcp.providers.base import BaseHttpGateway
+from ark_mcp.providers.base import BaseHttpGateway, safe_response_field
+from ark_mcp.providers.base import parse_retry_after as _parse_retry_after
 from ark_mcp.providers.byteplus_openapi.signing import OpenApiCredentials, sign_request
 
 SERVICE = "ark"
 VERSION = "2024-01-01"
 
-# Actions that create or change provider state. A 5xx or timeout on these is
-# ambiguous (the provider may have acted), so they are never retried blindly.
-MUTATING_ACTIONS: frozenset[str] = frozenset(
-    {
-        "CreateAssetGroup",
-        "CreateAsset",
-        "UpdateAssetGroup",
-        "UpdateAsset",
-        "DeleteAsset",
-        "DeleteAssetGroup",
-        "CreateVisualValidateSession",
-    }
-)
+# Updates and deletes can acknowledge success with metadata alone.
+_ACK_ACTIONS = frozenset({"UpdateAssetGroup", "UpdateAsset", "DeleteAsset", "DeleteAssetGroup"})
+# Do not retry these actions blindly after an ambiguous response.
+MUTATING_ACTIONS = _ACK_ACTIONS | {"CreateAssetGroup", "CreateAsset", "CreateVisualValidateSession"}
 
 # Provider error codes that indicate throttling; retryable like HTTP 429.
 _THROTTLE_CODES: frozenset[str] = frozenset(
@@ -102,8 +92,7 @@ class ModelArkOpenApiGateway(BaseHttpGateway):
 
     @staticmethod
     def extract_request_id(response: httpx.Response) -> str | None:
-        value = response.headers.get("X-Tt-Logid") or response.headers.get("x-tt-logid")
-        return str(value) if value is not None else None
+        return safe_response_field(response, response.headers.get("X-Tt-Logid"))
 
     def _host(self) -> str:
         url = httpx.URL(self._base_url)
@@ -147,62 +136,95 @@ class ModelArkOpenApiGateway(BaseHttpGateway):
             raise self.normalize_connection_error(action, exc) from exc
         except httpx.TransportError as exc:
             if mutation:
-                raise ProviderError(
-                    NormalizedProviderError(
-                        provider=self.PROVIDER,
-                        operation=action,
-                        code="TRANSPORT_ERROR",
-                        message=f"Transport error during '{action}': {exc}",
-                        retryable=False,
-                        ambiguous_completion=True,
-                    )
-                ) from exc
+                raise self.ambiguous_transport_error(action, exc) from exc
             raise self.normalize_transport_error(action, exc) from exc
 
         body_json: Any
         try:
             body_json = response.json()
-        except (json.JSONDecodeError, ValueError):
+        except (ValueError, RecursionError):
             body_json = None
 
-        if response.status_code >= 400 or _metadata_error(body_json) is not None:
-            raise self.normalize_error(response, action)
+        metadata = body_json.get("ResponseMetadata", {}) if isinstance(body_json, dict) else None
+        # A redirect or a different action's throttling code cannot authorize a retry.
+        mismatch = isinstance(metadata, dict) and metadata.get("Action", action) != action
+        token = body.get("BytedToken")
+        if not mismatch and (
+            response.is_error or (response.is_success and _metadata_error(body_json) is not None)
+        ):
+            raise self.normalize_error(response, action, verification_token=token)
 
-        if not isinstance(body_json, dict):
-            raise ProviderError(
-                NormalizedProviderError(
-                    provider=self.PROVIDER,
-                    operation=action,
-                    http_status=response.status_code,
-                    code="INVALID_RESPONSE",
-                    message="ModelArk OpenAPI returned a non-JSON success response.",
-                    request_id=self.extract_request_id(response),
-                    retryable=False,
-                    ambiguous_completion=mutation,
-                )
+        if (
+            response.is_success
+            and not mismatch
+            and isinstance(metadata, dict)
+            and metadata.get("Error") is None
+        ):
+            result = body_json.get("Result")
+            if isinstance(result, dict) and (
+                action not in _ACK_ACTIONS or result.get("Error") is None
+            ):
+                return cast("dict[str, Any]", result)
+            if (
+                result is None
+                and action in _ACK_ACTIONS
+                and safe_response_field(response, metadata.get("RequestId"))
+            ):
+                return {}
+        message = (
+            "ModelArk OpenAPI returned a non-JSON success response."
+            if response.is_success and body_json is None
+            else "ModelArk OpenAPI returned an invalid response."
+        )
+        raise ProviderError(
+            NormalizedProviderError(
+                provider=self.PROVIDER,
+                operation=action,
+                http_status=response.status_code,
+                code="INVALID_RESPONSE",
+                message=message,
+                request_id=None if token else self.extract_request_id(response),
+                retryable=False,
+                ambiguous_completion=mutation,
             )
-        result = body_json.get("Result")
-        return cast("dict[str, Any]", result) if isinstance(result, dict) else {}
+        )
 
     @classmethod
-    def normalize_error(cls, response: httpx.Response, operation: str) -> ProviderError:
+    def normalize_error(
+        cls, response: httpx.Response, operation: str, *, verification_token: str | None = None
+    ) -> ProviderError:
         """Normalize an OpenAPI error (``ResponseMetadata.Error``) to ``ProviderError``."""
         status = response.status_code
         request_id = cls.extract_request_id(response)
         code: str | None = None
-        message = f"ModelArk OpenAPI {operation} failed with HTTP {status}."
+        fallback = f"ModelArk OpenAPI {operation} failed with HTTP {status}."
+        message = fallback
         try:
             parsed: Any = response.json()
-        except (json.JSONDecodeError, ValueError):
+        except (ValueError, RecursionError):
             parsed = None
         error_obj = _metadata_error(parsed)
         if error_obj is not None:
-            code = str(error_obj.get("Code") or "") or None
-            if error_obj.get("Message"):
-                message = str(error_obj["Message"])
-            metadata = parsed.get("ResponseMetadata") if isinstance(parsed, dict) else None
-            if isinstance(metadata, dict) and metadata.get("RequestId"):
-                request_id = str(metadata["RequestId"])
+            raw_code = error_obj.get("Code")
+            code = safe_response_field(
+                response, str(raw_code) if type(raw_code) is int else raw_code
+            )
+            message = (
+                safe_response_field(response, error_obj.get("Message"), message=True) or message
+            )
+            request_id = (
+                safe_response_field(response, parsed["ResponseMetadata"].get("RequestId"))
+                or request_id
+            )
+
+        # The verification credential travels in the body, outside the signed headers.
+        if verification_token:
+            if verification_token in (request_id or ""):
+                request_id = None
+            if verification_token in (code or ""):
+                code = None
+            if verification_token in message:
+                message = fallback
 
         if status in {401, 403} or (code or "").startswith(("InvalidAccessKey", "InvalidSecret")):
             permission = (
@@ -246,22 +268,6 @@ class ModelArkOpenApiGateway(BaseHttpGateway):
         return ProviderError(normalized)
 
 
-def _parse_retry_after(value: str | None, *, now: datetime) -> float | None:
-    if value is None:
-        return None
-    try:
-        seconds = float(value)
-    except ValueError:
-        try:
-            retry_at = parsedate_to_datetime(value)
-            if retry_at.tzinfo is None:
-                return None
-            seconds = max(0.0, (retry_at - now).total_seconds())
-        except (TypeError, ValueError, OverflowError):
-            return None
-    return seconds if math.isfinite(seconds) and seconds >= 0 else None
-
-
 def _metadata_error(body: Any) -> dict[str, Any] | None:
     if not isinstance(body, dict):
         return None
@@ -269,6 +275,9 @@ def _metadata_error(body: Any) -> dict[str, Any] | None:
     if not isinstance(metadata, dict):
         return None
     error = metadata.get("Error")
-    if isinstance(error, dict) and (error.get("Code") or error.get("Message")):
+    if isinstance(error, dict) and any(
+        (isinstance(value, str) and value.strip()) or type(value) is int
+        for value in (error.get("Code"), error.get("Message"))
+    ):
         return error
     return None

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from typing import Any
 from urllib.parse import urlsplit
+
+from ark_mcp.providers.modelark.schemas import data_uri_prefix
 
 
 def redact_media_url(url: str) -> str:
@@ -18,3 +21,20 @@ def redact_media_url(url: str) -> str:
     if parts.scheme == "https":
         return f"{parts.scheme}://{parts.netloc}"
     return url
+
+
+def preview_references(
+    items: list[dict[str, Any]] | None, *, audio: bool = False
+) -> list[dict[str, Any]] | None:
+    """Redact once per batch without allocating full inline URIs for each variation."""
+    if not items:
+        return None
+    references = []
+    for item in items:
+        if item.get("data"):
+            size = len(data_uri_prefix(item, audio=audio)) + len(item["data"])
+            url = f"<base64: {size} bytes>"
+        else:
+            url = redact_media_url(item["url"])
+        references.append({**item, "kind": "url", "url": url, "data": None})
+    return references

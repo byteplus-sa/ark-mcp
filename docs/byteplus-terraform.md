@@ -350,7 +350,8 @@ fresh credentials without rewriting runtime configuration.
 The provider file must also be a same-owner regular mode-`0600` file. The CLI
 copies the ModelArk, Seed Speech and Vision AI product keys, ModelArk/Seed Audio
 base URLs, supported OmniHuman feature flags and spend/rate/concurrency/retention
-limits.
+limits. The guided deployment supports only `BYTEPLUS_CV_API_KEY` for Vision AI.
+It never transfers Vision AI signing keys or session tokens.
 IAM, JWT, object-storage credentials and custom model bindings are **not**
 copied. This CLI creates three independent secrets once: team key, Redis
 password and job-snapshot encryption key. Subsequent runs preserve them.

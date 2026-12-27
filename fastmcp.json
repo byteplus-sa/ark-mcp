@@ -11,12 +11,16 @@
     "dependencies": [
       "boto3>=1.43,<2.0",
       "cachetools>=7.1.4,<8",
+      "cryptography>=50.0.2",
       "fastmcp[tasks]>=4.1.8,<4.2",
       "httpx>=0.28.1,<1.0",
-      "pillow>=13.0.0,<14",
+      "jsonschema>=4.26.0",
       "prometheus-client>=0.25.0,<1.0",
       "pydantic>=2.13.4,<3.0",
       "pydantic-settings>=2.14.2,<3.0",
+      "pyvips>=3.2.0,<4",
+      "pyvips-binary>=8.18.8,<9",
+      "referencing>=0.37.0",
       "starlette>=1.3.1,<2",
       "tos>=2.9.2,<3.0",
       "truststore>=0.10.4,<1.0"

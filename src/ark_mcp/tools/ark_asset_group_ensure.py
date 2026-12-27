@@ -10,6 +10,7 @@ from ark_mcp.domain.errors import ProviderError
 from ark_mcp.providers.modelark.assets import AssetService
 from ark_mcp.tools._asset_models import AssetGroupEnsureInput, AssetGroupResult
 from ark_mcp.tools._asset_shared import asset_call, resolve_subject_group
+from ark_mcp.tools._catalog import tool_annotations
 from ark_mcp.tools._errors import provider_error_result
 
 
@@ -39,9 +40,4 @@ async def ark_asset_group_ensure(
     return AssetGroupResult(group=group, created=created)
 
 
-TOOL_ANNOTATIONS = {
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": True,
-}
+TOOL_ANNOTATIONS = tool_annotations(idempotent=True)

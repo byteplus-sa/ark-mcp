@@ -26,6 +26,12 @@ tracks releases, while `edge` tracks passing main builds. See
 docker build --tag ark-mcp:latest .
 ```
 
+If your lockfile uses a public package mirror, you can pass
+`--build-arg UV_DEFAULT_INDEX=https://your-mirror.example/simple/` to
+`docker build` so isolated build dependencies use the same index. The argument
+applies only to the builder. **Use a trusted, credential-free HTTPS URL.**
+Build arguments can appear in image history and provenance.
+
 The image uses pinned Python and uv versions, installs the locked production
 environment, runs as UID/GID 1001, and probes `/health` with Python's standard
 library. Docker, Compose and Terraform default to `MCP_AUTH_MODE=api_key`;

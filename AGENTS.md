@@ -58,8 +58,10 @@ separate tools. The flow is discovery → create → poll:
   (scopes `gen:read` / `gen:delete`).
 - **OmniHuman 2.0** — image + audio to talking-avatar video through BytePlus
   Vision AI (`omnihuman_create_task`, `omnihuman_get_task`,
-  `omnihuman_cancel_task`). Bearer `BYTEPLUS_CV_API_KEY`; gated by
-  `BYTEPLUS_OMNIHUMAN_ENABLED`; disabled by default.
+  `omnihuman_cancel_task`). Disabled by default. Set `BYTEPLUS_OMNIHUMAN_ENABLED=true`
+  with either `BYTEPLUS_CV_API_KEY` or dedicated `BYTEPLUS_CV_ACCESS_KEY` and
+  `BYTEPLUS_CV_SECRET_KEY`. Temporary signing keys need `BYTEPLUS_CV_SESSION_TOKEN`.
+  The guided Terraform and Secret Manager workflows accept only the bearer key.
 - **Seed 2.1 Understanding** — multimodal video/image understanding and
   reasoning through ModelArk Chat Completions; supports deep-thinking mode.
 - **Seed Audio Understanding** — audio understanding and reasoning
@@ -105,8 +107,8 @@ separate tools. The flow is discovery → create → poll:
 Seedance, Seedream, Seed 2.1 Understanding, Seed Audio Understanding, and
 Seed Audio 1.5 share the ModelArk data-plane host and Bearer authentication.
 Seed Audio 1.0, Seed TTS and Speech-to-Text are
-hosted by Seed Speech and use `X-Api-Key`. OmniHuman uses a separate Vision AI
-Bearer key. The asset library and moderation lookup use BytePlus IAM AK/SK with
+hosted by Seed Speech and use `X-Api-Key`. OmniHuman uses separate Vision AI
+bearer or signed credentials. The asset library and moderation lookup use BytePlus IAM AK/SK with
 OpenAPI V4 signatures. The provider gateways share one normalized domain layer.
 See `plans/PLAN_ARK_SEED_MULTIMODAL_MCP.md` for the full design.
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from itertools import product
+
 import pytest
 from pydantic import ValidationError
 
@@ -81,6 +83,21 @@ _LAST_FRAME = {"url": "https://example.com/end.png", "role": "last_frame"}
 
 
 class TestSeedanceFrameInputs:
+    def test_frame_only_requests_require_auto_mode_and_adaptive_ratio(self) -> None:
+        """781d5d1. Frames cannot become reference inputs by selecting an explicit mode."""
+        for images, mode, ratio, media in product(
+            ([_FIRST_FRAME], [_FIRST_FRAME, _LAST_FRAME]),
+            (None, "auto", "reference", "edit", "extend"),
+            (None, "adaptive", "16:9"),
+            ({}, {"videos": ["asset://clip"]}, {"audios": ["asset://voice"]}),
+        ):
+            request = dict(images=images, omni_reference_task_type=mode, ratio=ratio, **media)
+            if not media and mode in (None, "auto") and ratio in (None, "adaptive"):
+                SeedanceCreateTaskInput.model_validate(request)
+            else:
+                with pytest.raises(ValidationError):
+                    SeedanceCreateTaskInput.model_validate(request)
+
     @pytest.mark.parametrize(
         "images",
         [

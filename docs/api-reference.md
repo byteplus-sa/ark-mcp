@@ -28,9 +28,9 @@ determine the visible inventory.
 | 8 | `gen_task_get` | Seedance video tasks | Optional background retrieval | ModelArk |
 | 9 | `gen_task_list` | Seedance video tasks | Read-only | ModelArk |
 | 10 | `gen_task_cancel_or_delete` | Seedance video tasks | Destructive | ModelArk |
-| 11 | `omnihuman_create_task` | OmniHuman 2.0 (flag-gated) | Required background submission | Vision AI Bearer |
-| 12 | `omnihuman_get_task` | OmniHuman 2.0 (flag-gated) | Optional background retrieval | Vision AI Bearer |
-| 13 | `omnihuman_cancel_task` | OmniHuman 2.0 (flag-gated) | Destructive | Vision AI Bearer |
+| 11 | `omnihuman_create_task` | OmniHuman 2.0 (flag-gated) | Required background submission | Vision AI bearer or signed |
+| 12 | `omnihuman_get_task` | OmniHuman 2.0 (flag-gated) | Optional background retrieval | Vision AI bearer or signed |
+| 13 | `omnihuman_cancel_task` | OmniHuman 2.0 (flag-gated) | Destructive | Vision AI bearer or signed |
 | 14 | `seed_media_get_artifact` | Artifacts | Read-only | Local / shared key |
 | 15 | `seed_media_export_artifact` | Artifacts | Locate (read-only) or copy (stdio only) | Local stdio |
 | 16 | `seed_media_persist_url` | Artifacts | Optional background task | Local / shared key |
@@ -398,6 +398,10 @@ rather than failing the call.
 
 ### AudioOutputOptions
 
+For Seed Audio 1.0, the artifact MIME type follows the requested encoding.
+The response omits the encoding, so the server assumes WAV when the request
+omits `format`. MP3 uses `audio/mpeg`, PCM uses `audio/pcm`, and Ogg uses `audio/ogg`.
+
 | Field | Type | Default | Constraints |
 |---|---|---|---|
 | `format` | `"wav"` \| `"mp3"` \| `"pcm"` \| `"ogg"` | — | — |
@@ -508,7 +512,7 @@ and dry runs. Registered whenever `BYTEPLUS_MODELARK_API_KEY` is set; requires
 | `variations` | integer | No | `1` | **1-10** independent parallel generations |
 | `variation_prompts` | list[string] | No | — | Exactly `variations` entries (each 1-4000 chars); overrides `prompt` |
 | `persist` | boolean | No | `true` | Persist as durable MCP resources |
-| `dry_run` | boolean | No | `false` | Validate and return `preview`; **no provider call, nothing billed** |
+| `dry_run` | boolean | No | `false` | Return `preview` without generating or billing. Resolving `asset://` references can still contact the provider |
 | `output_path` | string | No | — | Local file, or directory ending `/`; **must be a directory when `variations > 1` or `max_images > 1`**; stdio only, requires `persist=true` |
 | `overwrite` | boolean | No | `false` | Replace existing files at `output_path` |
 
@@ -602,8 +606,8 @@ Variations report missing/undeliverable outputs as explicit errors in `summary`.
 | Field | Type | Description |
 |---|---|---|
 | `requests` | list[object] | Provider request bodies, one per variation. Reference URLs are reduced to scheme and host, Base64 to its size, and `safety_identifier` redacted |
-| `estimated_cost_usd` | number | Budget estimate using a cached account rate, the Seedream 5.5 high-resolution list price, or a built-in fallback |
-| `price_source` | `"catalog"` \| `"builtin"` | `catalog` indicates a fresh cached account rate. `builtin` indicates a high-resolution list-price estimate or fallback |
+| `estimated_cost_usd` | number | Sum of the [estimated reservations](runtime.md#seedream-pricing) for all variations, including applicable reference charges |
+| `price_source` | `"catalog"` \| `"builtin"` | `catalog` means at least one fresh account rate contributed. `builtin` uses public or fallback rates only |
 
 ### Examples
 
@@ -716,13 +720,14 @@ Variations report missing/undeliverable outputs as explicit errors in `summary`.
       { "model": "dola-seedream-5-0-pro-260628", "prompt": "A lighthouse at dusk", "seed": 7, "stream": false, "optimize_prompt_options": { "mode": "standard" } },
       { "model": "dola-seedream-5-0-pro-260628", "prompt": "A lighthouse at dusk", "seed": 8, "stream": false, "optimize_prompt_options": { "mode": "standard" } }
     ],
-    "estimated_cost_usd": 0.06,
+    "estimated_cost_usd": 0.18,
     "price_source": "builtin"
   }
 }
 ```
 
-The `estimated_cost_usd` value above is illustrative only.
+This example assumes two Pro variations at the default 2K list rate of
+$0.09 per output. Account rates may differ.
 
 ---
 
@@ -775,7 +780,7 @@ for the models configured on a given server):
 | `audios` | list[SeedanceAudioInput] | No | — | Up to 10 clips, subject to per-model limits. Seedance 2.5 and 2.6 models accept audio-only input. Seedance 2.0 models need an image or video too |
 | `model` | string | No | `SEEDANCE_DEFAULT_MODEL` | Exact configured ID from `ark_list_models(kind='video')`. With `draft_task_id`, omit to reuse the Draft task's model |
 | `resolution` | `"480p"` \| `"720p"` \| `"1080p"` \| `"4k"` | No | See description | Per-model set checked at runtime. `draft=true` uses `480p`. `draft_task_id` accepts `1080p` (default) or `4k` |
-| `ratio` | string | No | — | `16:9`, `4:3`, `1:1`, `3:4`, `9:16`, `21:9`, or `adaptive` (provider default). Edit, extend, first-frame, and first/last-frame requests on 2.5 and 2.6 require it omitted or `adaptive` |
+| `ratio` | string | No | — | `16:9`, `4:3`, `1:1`, `3:4`, `9:16`, `21:9`, or `adaptive` (provider default). Omit `ratio` or use `adaptive` for all frame inputs and for edit or extend requests on 2.5 and 2.6 |
 | `duration` | integer | No | — | -1 (auto) or 4 up to the model max (15 for 2.0, 30 for 2.5 and 2.6). `edit` requires -1 or omitted |
 | `omni_reference_task_type` | `"auto"` \| `"reference"` \| `"edit"` \| `"extend"` | No | — | 2.5 and 2.6 models only. `edit`/`extend` need at least one reference video |
 | `output_format` | `"mp4"` \| `"mov"` | No | — | 2.5 and 2.6 models only. `mov` is H.264, YUV 4:4:4, PCM audio for post-production. Some players cannot play it |
@@ -791,7 +796,7 @@ for the models configured on a given server):
 | `variation_prompts` | list[string] | No | — | Exactly `variations` entries, each 1-32,000 chars; overrides `prompt` |
 | `dry_run` | boolean | No | `false` | Validate and return provider request bodies plus a cost estimate; **nothing is submitted or billed** |
 
-\* At least one of `prompt`, `images`, `videos`, or `audios` is required
+\* At least one of `prompt`, `variation_prompts`, `images`, `videos` or `audios` is required
 (unless `draft_task_id` is set). `variations > 1` needs `prompt` or
 `variation_prompts`.
 
@@ -810,8 +815,8 @@ Request is not valid for model '<id>' (<family>):
 Call ark_list_models(kind='video') for per-model limits.
 ```
 
-`asset://` references are preflighted against the private asset library
-before submission, including on dry runs.
+With AK/SK configured and `SEEDANCE_ASSET_PREFLIGHT` enabled, the server checks
+`asset://` references against the private asset library, including on dry runs.
 
 #### Auto-locked parameters by task type
 
@@ -858,10 +863,14 @@ overridden:
   parallel. Partial failures are reported per entry in `tasks` (with `error`)
   rather than failing the call.
 - **Dry run:** `dry_run: true` runs all validation and returns `preview`
-  instead of submitting. Through `ark_job_submit`, a dry run finishes on the
-  first `ark_job_get`.
-- **Cost previews** use the static 2.5 per-task estimate for both 2.5 and
-  2.6, including Flash. Actual token charges vary with resolution and duration.
+  without submitting a generation task. Draft and asset checks may still read
+  provider records. With `ark_job_submit`, poll `ark_job_get` until the job finishes.
+- **Cost preview.** For supported 2.0, 2.5 and 2.6 models without input video,
+  a fixed ratio and duration enable a resolution-based estimate. Missing settings,
+  adaptive dimensions, video references and custom endpoints can trigger a
+  [flat fallback](runtime.md#seedance-pricing) that understates spend.
+  Both 2.6 variants support settlement from completion tokens on `gen_task_get`
+  when the server saved a matching rate at submission.
 
 ### SeedanceImageInput
 
@@ -871,6 +880,7 @@ Extends `MediaSource` with a `role` field. A bare URL string,
 `first_frame` and optionally one `last_frame`. The tool rejects duplicate
 frame roles, a lone last frame, or any mix of frames and reference images,
 videos or audio. Omit `omni_reference_task_type` for frame inputs.
+On 2.5 and 2.6, including Flash, `"auto"` is also accepted.
 
 | Field | Type | Description |
 |---|---|---|
@@ -933,7 +943,7 @@ variations, and dry runs**:
 | Field | Type | Description |
 |---|---|---|
 | `requests` | list[object] | Provider request bodies, one per variation. HTTPS media URLs are reduced to scheme and host, inline Base64 to its size; `asset://` references are kept |
-| `estimated_cost_usd` | number | Static estimate from the server's price table for all requests; **not a provider quote** |
+| `estimated_cost_usd` | number | Sum of the estimated USD reservations across all variations. The provider's actual charges may differ. |
 
 ### Polling
 
@@ -1085,7 +1095,7 @@ automatically; 429 and 5xx responses are retried.
 | `model` | string | No | Configured Seed 2.1 model | Must be in capability registry |
 | `reasoning_effort` | `"low"` \| `"medium"` \| `"high"` | No | `"medium"` | Depth of deep thinking; always sent |
 | `response_format` | UnderstandingResponseFormat | No | — | JSON / JSON Schema, enforced provider-side |
-| `json_retry` | integer | No | `0` | 0-2 extra billed attempts on a JSON parse or validation failure with budget available. The server skips retries for truncated answers. |
+| `json_retry` | integer | No | `0` | 0-2 extra billed attempts on JSON parse or validation errors if budget permits. Skipped when `finish_reason="length"`. A blocked or failed retry preserves the last billed answer. |
 | `save_to` | string | No | — | Absolute file path; stdio only, inside an output root; validated before billing |
 | `overwrite` | boolean | No | `false` | Replace an existing `save_to` file with different content |
 | `return_content` | `"full"` \| `"summary"` \| `"none"` | No | `"full"` | `summary` inlines the first 2,000 characters; `none` inlines nothing |
@@ -1244,7 +1254,8 @@ unremoved files expire after roughly one day. See [tool details](tools.md#seed_a
 Transcribe audio to text via Seed Speech ASR as a required background job. The
 tool submits audio over HTTP and polls internally until complete; retrieve the
 full `TranscriptionResult` from the background result. There is no separate
-provider task tool or object-storage upload requirement.
+provider task tool or object-storage upload requirement. After submission, transient query failures
+retry the poll with the same request ID within the original polling deadline.
 
 ### Input
 
@@ -1349,7 +1360,7 @@ Returns `GenTaskGetOutput`:
 | `created_at` / `updated_at` | string | ISO-8601 |
 | `outputs` | list[TaskOutputFile] | `video` and optional `last_frame` once the task succeeds |
 | `error` | TaskError \| null | Provider `code` and `message` when failed |
-| `usage` | TaskUsage \| null | `prompt_tokens`, `completion_tokens`, `total_tokens` when reported |
+| `usage` | TaskUsage \| null | Provider token counts when valid. On success, `completion_tokens` alone can [update the original budget reservation](runtime.md#seedance-pricing) once. Do not add `prompt_tokens` or `total_tokens`. |
 | `draft` | boolean \| null | `true` for a Seedance Draft task (480p preview); once it has succeeded, pass its `task_id` as `draft_task_id` within 14 days of `created_at` (7 if created before 2026-10-28 10:00 UTC+8) |
 | `settings` | SeedanceTaskSettings \| null | Provider-reported generation settings such as resolution, duration, ratio and audio. Non-null top-level values take precedence over nested content |
 | `queue` | SeedanceQueueInfo \| null | Server-derived queue timing for a queued or running video task; `null` once finished |
@@ -1548,8 +1559,11 @@ outputs unavailable through `gen_task_get`.
 
 ## 11–13. omnihuman_create_task / omnihuman_get_task / omnihuman_cancel_task
 
-Registered when `BYTEPLUS_OMNIHUMAN_ENABLED=true` and `BYTEPLUS_CV_API_KEY` is
-set. Scopes: `omnihuman:create`, `omnihuman:read`, `omnihuman:cancel`.
+Registration needs `BYTEPLUS_OMNIHUMAN_ENABLED=true` and either
+`BYTEPLUS_CV_API_KEY` or both `BYTEPLUS_CV_ACCESS_KEY` and `BYTEPLUS_CV_SECRET_KEY`.
+Temporary signing credentials also need `BYTEPLUS_CV_SESSION_TOKEN`. Both
+[Vision AI modes](api-keys.md#byteplus-vision-ai-omnihuman) use the same scopes
+`omnihuman:create`, `omnihuman:read` and `omnihuman:cancel`.
 
 `omnihuman_create_task` input: `image` and `audio` (HTTPS URL or
 `seed-media://artifacts/<id>`), optional `prompt` (max 2000 characters), and
@@ -1758,7 +1772,7 @@ references, which are URL-only.
 | `mime_type` | string | For `data` items | Must be in the allowed list for `media_type`. For `file_path` items it is guessed from the extension when omitted; if it cannot be guessed, that item fails with `Could not infer mime_type ...` |
 | `data` | string | one of | Base64 bytes; mutually exclusive with `file_path` |
 | `file_path` | string | one of | Absolute local path (stdio only); mutually exclusive with `data` |
-| `key_prefix` | string | No | Default `"references"`; alphanumeric, `-`, `_`, `/` |
+| `key_prefix` | string | No | Defaults to `references`. Start with an ASCII letter or digit. Use ASCII letters, digits, `-` and `_` with `/` between nonempty segments. |
 
 **Limits:**
 

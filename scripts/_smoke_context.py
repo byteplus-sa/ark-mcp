@@ -1,68 +1,92 @@
-"""Shared MCP client and legacy context helpers for standalone smoke scripts."""
+"""Shared MCP client helpers for standalone smoke scripts."""
 
 from __future__ import annotations
 
+import argparse
+import asyncio
 import json
+import sys
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from fastmcp.tools import ToolResult
 from pydantic import BaseModel
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable, Coroutine
     from pathlib import Path
+    from typing import Any
 
     from fastmcp import Client
 
+    from ark_mcp.artifacts.store import ArtifactStore
     from ark_mcp.config.env import Settings
+    from ark_mcp.domain.artifacts import ArtifactRef
     from ark_mcp.runtime import RuntimeServices
+    from ark_mcp.tools._generation_tasks_shared import GenTask
+    from ark_mcp.tools.seedance_create_task import SeedanceCreateTaskOutput
+
+SHORT_SPEECH = 'Max duration: 1 second. Speak only "Hi." No music or sound effects.'
 
 
-@dataclass
-class SmokeContext:
-    """Capture handler diagnostics while supplying runtime lifecycle services."""
+def image_size(minimal: bool) -> str:
+    from ark_mcp.config.env import get_settings
 
-    messages: list[str] = field(default_factory=list)
-    progress_reports: list[tuple[int, int]] = field(default_factory=list)
-    lifespan_context: dict[str, Any] = field(default_factory=dict)
-
-    async def info(self, message: str, **kwargs: object) -> None:
-        self.messages.append(f"INFO: {message}")
-
-    async def debug(self, message: str, **kwargs: object) -> None:
-        self.messages.append(f"DEBUG: {message}")
-
-    async def warning(self, message: str, **kwargs: object) -> None:
-        self.messages.append(f"WARNING: {message}")
-
-    async def error(self, message: str, **kwargs: object) -> None:
-        self.messages.append(f"ERROR: {message}")
-
-    async def report_progress(self, progress: int, total: int) -> None:
-        self.progress_reports.append((progress, total))
+    if minimal and get_settings().seedream_default_model == "dola-seedream-5-5-261028":
+        return "960x960"
+    return "1024x1024"
 
 
-def require_tool_success[T](result: T | ToolResult) -> T:
-    """Unwrap a successful tool output or expose its normalized error.
+def run_cli(main: Callable[[bool], Coroutine[Any, Any, int]]) -> int:
+    parser = argparse.ArgumentParser(
+        description="Live MCP generation smoke test. This submits billable requests.",
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        "--minimal",
+        action="store_true",
+        help="Use 960x960 on Seedream 5.5, brief speech, silent 4s 480p videos and two per variation batch.",
+    )
+    args = parser.parse_args()
+    try:
+        return asyncio.run(main(args.minimal))
+    except Exception as exc:
+        print(
+            f"Smoke failed ({type(exc).__name__}). Check saved task IDs before retrying.",
+            file=sys.stderr,
+        )
+        return 1
 
-    Direct handler invocation returns ``ToolResult`` for provider failures so
-    an MCP client receives a structured ``isError`` response instead of a
-    Python exception.  A smoke test must treat that result as a failure.
-    """
-    if isinstance(result, ToolResult):
-        details = result.structured_content or {"content": result.content}
-        raise RuntimeError(f"Tool returned an error result: {json.dumps(details, default=str)}")
-    return result
+
+def header(title: str) -> None:
+    print(f"\n{'=' * 60}")
+    print(f"  {title}")
+    print(f"{'=' * 60}\n")
+
+
+async def save_artifact(store: ArtifactStore, ref: ArtifactRef, directory: Path, name: str) -> None:
+    """Verify retrieval and save a nonempty copy inside the smoke directory."""
+    from ark_mcp.artifacts._base import _mime_to_ext
+    from ark_mcp.security.output_paths import write_output_file
+
+    if not name or "/" in name or "\\" in name or name in {".", ".."}:
+        raise ValueError("Invalid smoke output filename.")
+    stored = await store.get(ref.id)
+    if not stored.data or (stored.media_type, stored.mime_type) != (ref.media_type, ref.mime_type):
+        raise ValueError("Smoke artifact is empty or has unexpected metadata.")
+    root = directory.resolve()
+    extension = ".jpeg" if ref.mime_type == "image/jpeg" else _mime_to_ext(ref.mime_type)
+    output = root / f"{name}{extension}"
+    write_output_file(output, stored.data, roots=[root], overwrite=True)
+    print(f"  Saved verified copy: {output} ({len(stored.data):,} bytes)")
 
 
 @dataclass
 class SmokeClient:
     """Run smoke workflows through the public MCP task protocol."""
 
-    client: Client
-    foreground_client: Client | None = None
+    client: Client[Any]
+    foreground_client: Client[Any] | None = None
 
     async def call[T: BaseModel](
         self, name: str, params: BaseModel, output_type: type[T], *, background: bool = True
@@ -77,7 +101,44 @@ class SmokeClient:
         else:
             client = self.foreground_client or self.client
             result = await client.call_tool(name, arguments)
+        if result.is_error:
+            raise RuntimeError(f"{name} returned an MCP error. Check the task before retrying.")
         return output_type.model_validate(result.structured_content)
+
+    async def video_status(self, task_id: str, *, persist: bool = False) -> GenTask:
+        from ark_mcp.tools.gen_task_get import GenTaskGetInput, GenTaskGetOutput
+
+        result = await self.call(
+            "gen_task_get",
+            GenTaskGetInput(task_ids=[task_id], persist_output=persist),
+            GenTaskGetOutput,
+            background=persist,
+        )
+        if result.errors or len(result.tasks) != 1 or result.tasks[0].task_id != task_id:
+            raise ValueError("Unexpected video lookup result. Check saved task IDs.")
+        task = result.tasks[0]
+        if not persist and task.usage:
+            print(f"  Completion tokens: {task.usage.completion_tokens}")
+        return task
+
+    def submitted_ids(
+        self, directory: Path, result: SeedanceCreateTaskOutput, expected: int
+    ) -> list[str]:
+        """Keep accepted IDs for recovery even when only part of the batch succeeded."""
+        ids = [item.task_id for item in result.tasks if item.task_id]
+        if ids:
+            self.save_provider_ids(directory, ids)
+        if (
+            result.failed
+            or result.submitted != expected
+            or len(result.tasks) != expected
+            or len(set(ids)) != expected
+            or {item.index for item in result.tasks} != set(range(expected))
+            or any(item.error for item in result.tasks)
+        ):
+            print("  Incomplete video submission. Check saved IDs before retrying.")
+            return []
+        return ids
 
     def save_provider_ids(self, directory: Path, task_ids: list[str]) -> None:
         import os

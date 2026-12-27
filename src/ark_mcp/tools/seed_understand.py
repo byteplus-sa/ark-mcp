@@ -19,17 +19,17 @@ from fastmcp import Context
 from fastmcp.tools import ToolResult
 from pydantic import Field, model_validator
 
-from ark_mcp.config.env import get_settings
-from ark_mcp.config.model_capabilities import get_capability_registry
 from ark_mcp.domain.artifacts import MediaType
 from ark_mcp.domain.media import MediaSource
 from ark_mcp.observability.logger import warning as log_warning
+from ark_mcp.tools._catalog import tool_annotations
 from ark_mcp.tools._task_execution import context_log
 from ark_mcp.tools._understanding_shared import (
     SeedUnderstandOutput,
     UnderstandingJsonSchema,
     UnderstandingOptions,
     UnderstandingResponseFormat,
+    prepare_understanding,
     run_understanding,
 )
 
@@ -100,17 +100,10 @@ async def seed_understand(
     to a file. Choose the model with ark_list_models(kind='understanding'). Requires
     background execution (ark_job_submit).
     """
-    await context_log(ctx, "info", "Starting Seed 2.1 multimodal understanding")
-    await ctx.report_progress(progress=10, total=100)
-
-    settings = get_settings()
-    if not settings.has_understanding:
-        raise ValueError(
-            "BYTEPLUS_MODELARK_API_KEY is not configured. Set it in .env to enable understanding tools."
-        )
-
-    registry = get_capability_registry()
-    caps = registry.get_understanding_capabilities(input.model)
+    settings, save_target = await prepare_understanding(
+        input, ctx, "Starting Seed 2.1 multimodal understanding"
+    )
+    caps = settings.capabilities.get_understanding_capabilities(input.model)
 
     image_count = len(input.images or [])
     video_count = len(input.videos or [])
@@ -142,7 +135,7 @@ async def seed_understand(
     return await run_understanding(
         input,
         ctx,
-        settings=settings,
+        save_target=save_target,
         model_id=caps.model_id,
         supports_thinking=caps.supports_thinking,
         output_cls=SeedUnderstandOutput,
@@ -152,9 +145,4 @@ async def seed_understand(
 
 
 # save_to writes local files, so the tool is not read-only.
-TOOL_ANNOTATIONS = {
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": False,
-    "openWorldHint": True,
-}
+TOOL_ANNOTATIONS = tool_annotations()

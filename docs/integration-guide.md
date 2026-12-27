@@ -52,6 +52,13 @@ For timeouts or lost responses, reconcile existing jobs before submitting again.
 Size the Redis deployment separately for encoded copies, results and other
 backend overhead.
 
+For repeated status reads, keep `persist_output=false` and use a foreground
+client. FastMCP 4.1.8 can automatically submit an optional task when a
+client advertises native task support. The Python smoke scripts use
+`Client(server, mode="legacy")` for these polls and a task-capable client
+for submission and final persistence. This keeps polls out of the retained
+job count. A capacity error during polling does not cancel the provider task.
+
 The repository tests both paths with the locked FastMCP **4.1.8** runtime. The
 ordinary path is covered in-process, over a real subprocess stdio transport, and
 over authenticated Streamable HTTP without advertising the task extension.
@@ -128,6 +135,46 @@ Never resubmit after an ambiguous timeout simply to get another answer. Resume
 the existing job or reconcile its request ID first. Recovery of persisted media
 is distinct from another paid generation.
 
+### Opt-In Speech Transcription Tests
+
+**These tests send two recordings to Seed Speech and may incur charges.** Use
+local stdio settings and a valid `BYTEPLUS_SEED_SPEECH_API_KEY`. Run the live
+tests separately from the offline suite.
+
+```bash
+uv run pytest tests/live -q --force-enable-socket
+```
+
+The WAV test uses `sample/mix_s01_v03.wav` when present. The podcast test uses
+`out/pax_silica_podcast.mp3` and saves its transcript beside that file. Check
+that any existing samples are approved for upload before running.
+
+**Missing samples are synthesized locally** with FFmpeg and either macOS
+`say` (Samantha) or eSpeak NG on other platforms. FFmpeg needs the
+`libmp3lame` encoder for MP3. Each generated recording stays in the temporary
+test directory along with any generated transcript. The tests require an
+actual worker result with nonempty text and check a spoken keyword for
+synthesized samples. These short recordings exercise the live formats and
+task protocol. They do not measure long-recording accuracy or latency.
+
+### Live generation checks
+
+**Both commands submit paid requests.** Configure ModelArk and Seed Speech,
+use a private artifact directory, and run from a clean working directory.
+Use `--help` for offline instructions.
+
+```bash
+uv run python scripts/live_smoke_test.py --minimal
+uv run python scripts/live_smoke_test_variations.py --minimal
+```
+
+With the built-in 5.5 and 2.5 models, the first command reuses one
+960 × 960 image as a reference, requests short speech and generates
+one silent 480p, four-second video. The second requests two variations
+of each type. A speech duration hint is approximate. Omitting `--minimal`
+keeps the original workloads. If polling is interrupted, recover the task
+IDs from `.artifacts/smoke_provider_tasks.jsonl` before submitting more work.
+
 ### Opt-In Seedream Smoke Matrix
 
 `uv run python scripts/smoke_seedream55.py` prints offline help and makes no
@@ -140,7 +187,8 @@ submissions are never retried.
 
 Default cases cover opaque JPEG, transparent PNG, reference edit, point edit and
 bbox edit, using synthetic local PNG references rather than paid setup images.
-`--case` selects a subset; `--max-cases` caps the count. Optional Pro compatibility
+`--minimal` requests 960 × 960 outputs and retains all format and alpha
+checks. `--case` selects a subset and `--max-cases` caps the count. Optional Pro compatibility
 requires an explicit `--pro-model` and sufficient case cap (`--max-cases 6` for
 the complete matrix). Results go to a fresh private run directory under
 `.artifacts` by default, with sanitized `report.json` and durable media.

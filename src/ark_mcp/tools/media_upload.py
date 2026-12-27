@@ -19,12 +19,17 @@ from typing import Literal
 from uuid import uuid4
 
 from fastmcp import Context
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from ark_mcp.config.env import Settings, get_settings
 from ark_mcp.domain.errors import ProviderError
 from ark_mcp.observability.logger import info as log_info
-from ark_mcp.providers.object_storage import ObjectStorageGateway, make_object_storage_gateway
+from ark_mcp.observability.logger import warning as log_warning
+from ark_mcp.providers.object_storage import (
+    ObjectStorageGateway,
+    make_object_storage_gateway,
+    require_object_storage,
+)
 from ark_mcp.providers.retry import call_with_retry
 from ark_mcp.runtime import billed_provider_slot, get_principal, get_runtime
 from ark_mcp.security.media_policy import (
@@ -36,35 +41,45 @@ from ark_mcp.security.media_policy import (
     validate_image_mime,
     validate_video_mime,
 )
+from ark_mcp.tools._catalog import tool_annotations
 from ark_mcp.tools._task_execution import context_log
+from ark_mcp.tools.media_presign import validate_object_key
 
 
-class UploadRequest(BaseModel):
-    """One validated upload, built from a ``MediaUploadItem``."""
+class MediaUploadItem(BaseModel):
+    """One file to upload."""
 
     media_type: Literal["image", "audio", "video"] = Field(
-        ..., description="Media category for MIME and size validation."
+        ..., description="Media category used for validation."
     )
-    mime_type: str = Field(
-        ...,
-        description="MIME type of the media (e.g. 'video/mp4', 'image/png', 'audio/wav').",
+    mime_type: str | None = Field(
+        None,
+        description="MIME type (e.g. image/png). Inferred from file_path when omitted; required with data.",
     )
     data: str | None = Field(
-        None,
-        description="Base64-encoded media bytes. Mutually exclusive with file_path.",
+        None, description="Base64-encoded bytes. Exactly one of data or file_path."
     )
     file_path: str | None = Field(
-        None,
-        description=(
-            "Absolute path to a local file. stdio transport only. Mutually exclusive with data."
-        ),
+        None, description="Absolute local file path (stdio only). Exactly one of data or file_path."
     )
     key_prefix: str | None = Field(
         None,
-        description=(
-            "Optional object key prefix (default 'references'). Alphanumeric, '-', '_', '/' only."
-        ),
+        description="Object key prefix, default 'references'. Start with an ASCII letter or digit. Use ASCII letters, digits, '-' and '_' with '/' between nonempty segments.",
     )
+
+    @model_validator(mode="after")
+    def _infer_mime(self) -> MediaUploadItem:
+        if self.mime_type is None:
+            if self.file_path is None:
+                raise ValueError("mime_type is required for data items.")
+            self.mime_type = mimetypes.guess_type(self.file_path)[0]
+        return self
+
+
+class UploadRequest(MediaUploadItem):
+    """One validated upload, built from a ``MediaUploadItem``."""
+
+    mime_type: str = Field(..., description="Resolved MIME type for validation and upload.")
     expires_in_seconds: int | None = Field(
         None,
         ge=60,
@@ -76,7 +91,7 @@ class UploadRequest(BaseModel):
 
     @model_validator(mode="after")
     def _validate_input(self) -> UploadRequest:
-        if bool(self.data) == bool(self.file_path):
+        if (self.data is None) == (self.file_path is None) or not (self.data or self.file_path):
             raise ValueError("Provide exactly one of 'data' (Base64) or 'file_path'.")
         self._validate_mime_type()
         if self.data is not None:
@@ -84,7 +99,7 @@ class UploadRequest(BaseModel):
             max_bytes = _max_bytes(limits, self.media_type)
             check_base64_size(self.data, max_bytes, label=self.media_type)
         if self.key_prefix:
-            self._validate_key_prefix()
+            validate_object_key(self.key_prefix, field="key_prefix")
         return self
 
     def _validate_mime_type(self) -> None:
@@ -95,13 +110,6 @@ class UploadRequest(BaseModel):
                 validate_audio_mime(self.mime_type)
             case "video":
                 validate_video_mime(self.mime_type)
-
-    def _validate_key_prefix(self) -> None:
-        allowed = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_/")
-        if self.key_prefix and not set(self.key_prefix) <= allowed:
-            raise ValueError(
-                "key_prefix may only contain alphanumeric characters, '-', '_', and '/'."
-            )
 
 
 class UploadResult(BaseModel):
@@ -200,45 +208,6 @@ async def upload_one(
     return UploadResult(url=url, expires_at=expires_at, object_key=key, bytes=raw_size)
 
 
-def require_object_storage(settings: Settings) -> None:
-    """Raise when no object storage backend is configured."""
-    if not settings.has_object_storage:
-        raise ValueError(
-            "Object storage is not configured. Set TOS_* or S3_* credentials and "
-            "OBJECT_STORAGE_BACKEND (tos|s3)."
-        )
-
-
-class MediaUploadItem(BaseModel):
-    """One file to upload."""
-
-    media_type: Literal["image", "audio", "video"] = Field(
-        ..., description="Media category used for validation."
-    )
-    mime_type: str | None = Field(
-        None,
-        description="MIME type (e.g. image/png). Inferred from file_path when omitted; required with data.",
-    )
-    data: str | None = Field(
-        None, description="Base64-encoded bytes. Exactly one of data or file_path."
-    )
-    file_path: str | None = Field(
-        None, description="Absolute local file path (stdio only). Exactly one of data or file_path."
-    )
-    key_prefix: str | None = Field(
-        None,
-        description="Object key prefix, default 'references'. Only alphanumerics, '-', '_', '/'.",
-    )
-
-    @model_validator(mode="after")
-    def _infer_mime(self) -> MediaUploadItem:
-        if self.mime_type is None:
-            if self.file_path is None:
-                raise ValueError("mime_type is required for data items.")
-            self.mime_type = mimetypes.guess_type(self.file_path)[0]
-        return self
-
-
 class MediaUploadInput(BaseModel):
     """Input model for ``media_upload``."""
 
@@ -313,6 +282,14 @@ async def media_upload(input: MediaUploadInput, ctx: Context) -> MediaUploadOutp
                 expires_in_seconds=input.expires_in_seconds,
             )
             path, raw, size = prepare_upload(single, settings)
+        except (OSError, RuntimeError):
+            prepared.append("Could not access the local file.")
+            continue
+        except ValidationError as exc:
+            # The default Pydantic string can include the original media.
+            errors = exc.errors(include_input=False, include_context=False, include_url=False)
+            prepared.append(errors[0]["msg"])
+            continue
         except ValueError as exc:
             prepared.append(str(exc))
             continue
@@ -337,32 +314,26 @@ async def media_upload(input: MediaUploadInput, ctx: Context) -> MediaUploadOutp
         base = MediaUploadItemResult(
             index=index, file_path=item.file_path, mime_type=item.mime_type
         )
-        if isinstance(entry, str):
-            return base.model_copy(update={"error": entry, "retryable": False})
-        single, path, raw, size = entry
-        async with limiter:
-            try:
+        try:
+            if isinstance(entry, str):
+                return base.model_copy(update={"error": entry, "retryable": False})
+            single, path, raw, size = entry
+            async with limiter:
                 result = await upload_one(ctx, settings, gateway, single, path, raw, size)
-            except ProviderError as exc:
-                return base.model_copy(update={"error": exc.message, "retryable": exc.retryable})
-            except (ValueError, OSError) as exc:
-                return base.model_copy(update={"error": str(exc), "retryable": False})
-            finally:
-                done += 1
-                await ctx.report_progress(
-                    progress=10 + int(90 * done / len(input.items)), total=100
-                )
-        return base.model_copy(
-            update={
-                "url": result.url,
-                "object_key": result.object_key,
-                "expires_at": result.expires_at,
-                "bytes": result.bytes,
-            }
-        )
+            return base.model_copy(update=result.model_dump())
+        except ProviderError as exc:
+            return base.model_copy(update={"error": exc.message, "retryable": exc.retryable})
+        except Exception as exc:
+            log_warning("media_upload_failed", index=index, error_type=type(exc).__name__)
+            return base.model_copy(update={"error": "Upload failed.", "retryable": False})
+        finally:
+            done += 1
+            await ctx.report_progress(progress=10 + int(90 * done / len(input.items)), total=100)
 
     try:
-        items = list(await asyncio.gather(*(run(i) for i in range(len(input.items)))))
+        async with asyncio.TaskGroup() as group:
+            jobs = [group.create_task(run(i)) for i in range(len(prepared))]
+        items = [job.result() for job in jobs]
     finally:
         await gateway.close()
 
@@ -377,9 +348,4 @@ async def media_upload(input: MediaUploadInput, ctx: Context) -> MediaUploadOutp
     )
 
 
-TOOL_ANNOTATIONS = {
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": False,
-    "openWorldHint": True,
-}
+TOOL_ANNOTATIONS = tool_annotations()

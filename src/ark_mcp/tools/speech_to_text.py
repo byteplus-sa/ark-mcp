@@ -24,12 +24,12 @@ from ark_mcp.domain.errors import ProviderError
 from ark_mcp.domain.transcription import TranscriptionResult
 from ark_mcp.observability.logger import info as log_info
 from ark_mcp.observability.logger import warning as log_warning
-from ark_mcp.providers.retry import call_with_retry
 from ark_mcp.providers.seed_speech.asr import SeedSpeechAsrService
 from ark_mcp.runtime import billed_provider_slot, get_runtime
 from ark_mcp.security.media_policy import decode_base64_safely
 from ark_mcp.security.url_policy import UrlValidationError, validate_url
-from ark_mcp.tools._cost import log_cost_estimate
+from ark_mcp.tools._catalog import tool_annotations
+from ark_mcp.tools._cost import asr_cost, log_cost_estimate
 from ark_mcp.tools._errors import provider_error_result
 from ark_mcp.tools._task_execution import context_log
 
@@ -41,11 +41,26 @@ def _estimate_duration_seconds(num_bytes: int) -> float:
     return max(num_bytes / _BYTES_PER_SECOND_16KHZ_MONO_16BIT, 1.0)
 
 
+def _unresolved_asr_poll(exc: ProviderError) -> bool:
+    """A failed poll does not generally establish that the submission failed."""
+    if exc.operation != "query":
+        return exc.operation in {"query_asr", "query_asr_task"}
+    # Standard file ASR reports silent audio, rejected input and stopped
+    # tasks explicitly. Other statuses can mean the result could not be read.
+    return exc.http_status != 200 or not (
+        exc.code in {"20000003", "55001010", "55001011"} or (exc.code or "").startswith("45")
+    )
+
+
 class AsrAudioInput(BaseModel):
     """Audio source — resolved to raw bytes for HTTP submit."""
 
     audio_url: str | None = Field(
-        None, description="HTTPS URL of the audio (max 200 MB). Exactly one audio source."
+        None,
+        description=(
+            "HTTPS audio on an allowed provider or TOS host (max 200 MiB). "
+            "For S3 or other external hosts use audio_data instead. Exactly one audio source."
+        ),
     )
     audio_data: str | None = Field(
         None, description="Base64 audio bytes (max 200 MB decoded). Exactly one audio source."
@@ -68,7 +83,7 @@ class AsrAudioInput(BaseModel):
             try:
                 validate_url(self.audio_url)
             except UrlValidationError as exc:
-                log_warning("asr_audio_invalid_url", error=str(exc))
+                log_warning("asr_audio_invalid_url", error=type(exc).__name__)
                 raise ValueError(UrlValidationError.safe_message) from exc
         return self
 
@@ -128,8 +143,9 @@ async def _resolve_audio_bytes(audio: AsrAudioInput, ctx: Context) -> bytes:
 async def speech_to_text(input: SpeechToTextInput, ctx: Context) -> SpeechToTextOutput | ToolResult:
     """Transcribe audio to text with word-level timings via Seed Speech ASR.
 
-    Accepts an HTTPS URL, Base64 data, or a local file path (stdio only), up to
-    200 MB. Requires background execution (ark_job_submit).
+    Accepts an allowlisted provider or TOS HTTPS URL, Base64 data, or a local
+    file path (stdio only), up to 200 MiB. Requires background execution
+    (ark_job_submit or a native task).
     """
     await context_log(ctx, "info", "Starting speech-to-text transcription")
     await ctx.report_progress(progress=10, total=100)
@@ -143,7 +159,7 @@ async def speech_to_text(input: SpeechToTextInput, ctx: Context) -> SpeechToText
     try:
         audio_bytes = await _resolve_audio_bytes(input.audio, ctx)
     except (ProviderError, ValueError) as exc:
-        log_warning("audio_resolution_failed", error=str(exc))
+        log_warning("audio_resolution_failed", error=type(exc).__name__)
         await context_log(ctx, "error", "Audio resolution failed.")
         if isinstance(exc, ProviderError):
             return provider_error_result(exc)
@@ -166,9 +182,9 @@ async def speech_to_text(input: SpeechToTextInput, ctx: Context) -> SpeechToText
             provider="seed-speech",
             product="stt",
             estimated_cost_usd=estimated_cost,
-        ):
-            result, log_id = await call_with_retry(
-                lambda: service.transcribe(
+        ) as record_cost:
+            try:
+                result, log_id = await service.transcribe(
                     audio_bytes=audio_bytes,
                     audio_format=input.audio.audio_format,
                     language=options.language,
@@ -178,7 +194,23 @@ async def speech_to_text(input: SpeechToTextInput, ctx: Context) -> SpeechToText
                     poll_max=settings.seed_speech_asr_poll_max_seconds,
                     request_id=client_request_id,
                 )
-            )
+            except ProviderError as exc:
+                # A failed read can be retried by the service. Retrying the tool
+                # submits new audio, so retain the estimate unless ASR rejected it.
+                if not _unresolved_asr_poll(exc):
+                    raise
+                unresolved = exc.error.model_copy(
+                    update={
+                        "ambiguous_completion": True,
+                        "retryable": False,
+                        "request_id": exc.request_id or client_request_id,
+                    }
+                )
+                raise ProviderError(unresolved) from exc
+            # Standard file ASR accepts less than five hours. Keep the estimate
+            # when the provider omits usage or reports an impossible duration.
+            if result.duration_ms is not None and 0 < result.duration_ms < 5 * 3_600_000:
+                record_cost(asr_cost(result.duration_ms))
     except ProviderError as exc:
         await context_log(ctx, "error", f"Speech-to-text failed: {exc.message}")
         return provider_error_result(exc)
@@ -195,9 +227,4 @@ async def speech_to_text(input: SpeechToTextInput, ctx: Context) -> SpeechToText
     return SpeechToTextOutput(result=result, log_id=log_id)
 
 
-TOOL_ANNOTATIONS = {
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": False,
-}
+TOOL_ANNOTATIONS = tool_annotations(read_only=True, idempotent=True, open_world=False)

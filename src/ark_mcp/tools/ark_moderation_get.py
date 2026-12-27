@@ -14,6 +14,7 @@ from ark_mcp.domain.moderation import ModerationIdType, ModerationResult
 from ark_mcp.providers.modelark.moderation import ModerationService
 from ark_mcp.providers.modelark.openapi import ModelArkOpenApiGateway
 from ark_mcp.runtime import get_principal, get_runtime
+from ark_mcp.tools._catalog import tool_annotations
 from ark_mcp.tools._errors import provider_error_result
 
 
@@ -96,9 +97,4 @@ async def ark_moderation_get(
             await service.close()
 
 
-TOOL_ANNOTATIONS = {
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": True,
-}
+TOOL_ANNOTATIONS = tool_annotations(read_only=True, idempotent=True)

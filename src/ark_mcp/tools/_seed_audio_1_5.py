@@ -14,14 +14,16 @@ from pydantic import BaseModel, Field, TypeAdapter, field_validator, model_valid
 from ark_mcp.artifacts.store import MAX_AUDIO_URL_DOWNLOAD_BYTES
 from ark_mcp.config.model_capabilities import SEED_AUDIO_1_5_MAX_REFERENCE_AUDIOS
 from ark_mcp.domain.artifacts import ArtifactRef, MediaType
+from ark_mcp.domain.assets import is_asset_uri
 from ark_mcp.domain.errors import ProviderError
 from ark_mcp.domain.media import AudioReference, ReferenceImageInput, validate_reference_url
 from ark_mcp.providers.modelark.client import ModelArkGateway
+from ark_mcp.providers.modelark.pricing import get_price_book
 from ark_mcp.providers.modelark.seed_audio import SeedAudioModelArkService
 from ark_mcp.providers.retry import call_with_retry
 from ark_mcp.runtime import billed_provider_slot, get_principal, get_runtime
 from ark_mcp.security.media_policy import check_audio_duration_from_base64, check_base64_size
-from ark_mcp.tools._cost import log_cost_estimate
+from ark_mcp.tools._cost import log_cost_estimate, seed_audio_cost
 from ark_mcp.tools._errors import provider_error_result
 from ark_mcp.tools._persistence import persist_from_url, provider_url_ref
 from ark_mcp.tools._task_execution import context_log
@@ -143,7 +145,11 @@ class SeedAudioDubbingConfig(BaseModel):
 
     target_language: SeedAudioDubbingLanguage = Field(description="Target language code.")
     source_language: Literal["zh", "en"] | None = Field(
-        None, description="Source language code. Omit to detect it automatically."
+        None,
+        description=(
+            "Legacy input accepted for compatibility. ModelArk automatically detects English "
+            "or Chinese source speech. The server omits this field from the provider request."
+        ),
     )
     glossaries: list[SeedAudioGlossaryEntry] | None = Field(
         None, description="Preferred term translations. Mutually exclusive with custom_subtitle."
@@ -253,14 +259,12 @@ class SeedAudioModelArkOutput(BaseModel):
 
 def validate_modelark_references(input: SeedAudioGenerateInput) -> None:
     for reference in input.audio_references:
-        if reference.kind == "speaker" or (reference.url or "").startswith("asset://"):
+        if reference.kind == "speaker" or is_asset_uri(reference.url):
             raise ValueError("Seed Audio 1.5 audio references require an HTTPS URL or Base64 data.")
         mime = reference.mime_type or "audio/wav"
         if mime.lower().split(";", 1)[0].strip() not in _INPUT_AUDIO_FORMAT:
             raise ValueError("Seed Audio 1.5 audio references support WAV and MP3.")
-    if input.image_reference is not None and (input.image_reference.url or "").startswith(
-        "asset://"
-    ):
+    if input.image_reference is not None and is_asset_uri(input.image_reference.url):
         raise ValueError("Seed Audio 1.5 image references require an HTTPS URL or Base64 data.")
 
 
@@ -296,7 +300,10 @@ def build_modelark_request(input: SeedAudioGenerateInput) -> dict[str, Any]:
         if controls:
             request["audio_config"] = controls
     if input.dubbing_config is not None:
-        request["dubbing_config"] = input.dubbing_config.model_dump(exclude_none=True)
+        # Both translation and scripted dubbing reject an explicit source language.
+        request["dubbing_config"] = input.dubbing_config.model_dump(
+            exclude_none=True, exclude={"source_language"}
+        )
     if input.include:
         request["include"] = list(dict.fromkeys(input.include))
     if (
@@ -305,6 +312,26 @@ def build_modelark_request(input: SeedAudioGenerateInput) -> dict[str, Any]:
     ):
         raise ValueError("The request body exceeds 64 MiB. Use HTTPS URLs for large references.")
     return request
+
+
+def _rate_per_minute(input: SeedAudioGenerateInput) -> float:
+    if input.separate_audio:
+        category, fallback = "AudioEditCompletion", 0.05
+    elif input.dubbing_video:
+        category, fallback = "AudioDubbingCompletion", 0.60
+    elif input.reference_video:
+        category, fallback = "AudioV2ACompletion", 0.90
+    else:
+        category, fallback = "AudioCompletion", 0.15
+    pricing = get_price_book().lookup(input.model)
+    if pricing is None:
+        return fallback
+    rates = {
+        item.price
+        for item in pricing.charge_items
+        if item.charge_type == category and item.unit.strip().lower() == "minute"
+    }
+    return rates.pop() if len(rates) == 1 else fallback
 
 
 async def generate_modelark(
@@ -337,9 +364,18 @@ async def generate_modelark(
             runtime.provider_limiters.modelark_seed_audio,
             billed_provider_slot(
                 ctx, provider="modelark", product="audio", estimated_cost_usd=estimated_cost
-            ),
+            ) as record_cost,
         ):
+            # Keep the rate at submission even if the catalog refreshes during generation.
+            rate = _rate_per_minute(input)
             response, request_id = await call_with_retry(lambda: service.generate(request))
+            # duration_ms already sums the original durations of up to six stems.
+            duration_ms = response.usage.duration_ms
+            maximum_ms = 2_160_000 if input.separate_audio else 360_000
+            billing_seconds = None
+            if duration_ms is not None and 0 < duration_ms <= maximum_ms:
+                billing_seconds = duration_ms / 1000
+                record_cost(seed_audio_cost(billing_seconds, rate_per_minute=rate))
     except ProviderError as exc:
         await context_log(ctx, "error", "Seed Audio 1.5 generation failed.")
         return provider_error_result(exc)
@@ -389,9 +425,7 @@ async def generate_modelark(
         "duration_seconds": usage.final_duration_ms / 1000
         if usage.final_duration_ms is not None
         else None,
-        "billing_duration_seconds": usage.duration_ms / 1000
-        if usage.duration_ms is not None
-        else None,
+        "billing_duration_seconds": billing_seconds,
         "audio_tracks": tracks,
         "video_artifact": video,
         "subtitles": [

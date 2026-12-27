@@ -35,11 +35,13 @@ from ark_mcp.providers.retry import call_with_retry
 from ark_mcp.runtime import billed_provider_slot
 from ark_mcp.tools._asset_shared import resolve_asset_references
 from ark_mcp.tools._capability_checks import check_image_request, raise_on_violations
+from ark_mcp.tools._catalog import tool_annotations
 from ark_mcp.tools._errors import provider_error_result
 from ark_mcp.tools._local_export import local_export, output_path_field, overwrite_field
 from ark_mcp.tools._local_export import needs_persist as _needs_persist
 from ark_mcp.tools._parallel import generate_seeds
-from ark_mcp.tools._redaction import redact_media_url
+from ark_mcp.tools._redaction import preview_references
+from ark_mcp.tools._seedream_cost import SeedreamBudget
 from ark_mcp.tools._seedream_shared import (
     MAX_PROMPT_CHARACTERS,
     EditBbox,
@@ -48,9 +50,7 @@ from ark_mcp.tools._seedream_shared import (
     build_seedream_request,
     edit_prompt,
     generation_metadata,
-    log_seedream_cost_estimate,
     run_seedream_variations,
-    seedream_cost_estimate,
     store_response_images,
 )
 from ark_mcp.tools._task_execution import context_log
@@ -84,7 +84,8 @@ class SeedreamGenerateInput(BaseModel):
     images: list[ReferenceImageInput] | None = Field(
         None,
         description=(
-            "Reference or source images (per-model max in ark_list_models(kind='image'))."
+            "Reference or source images (per-model max in ark_list_models(kind='image')). "
+            "Asset URIs require BYTEPLUS_MODELARK_ASSET_REFERENCE_MODE=resolve."
         ),
     )
     point: EditCoordinate | None = Field(
@@ -271,12 +272,7 @@ class SeedreamGenerateOutput(BaseModel):
     )
 
 
-TOOL_ANNOTATIONS = {
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": False,
-    "openWorldHint": True,
-}
+TOOL_ANNOTATIONS = tool_annotations()
 
 
 @local_export(
@@ -349,13 +345,14 @@ async def _generate_single(
 ) -> SeedreamGenerateOutput | ToolResult:
     await ctx.report_progress(progress=30, total=100)
     request = build_seedream_request(input, caps, images, prompt=prompt, seed=input.seed)
-    estimated_cost = log_seedream_cost_estimate(input, caps)
+    budget = SeedreamBudget(input, caps)
     service = SeedreamService()
     try:
         async with billed_provider_slot(
-            ctx, provider="modelark", product="image", estimated_cost_usd=estimated_cost
-        ):
+            ctx, provider="modelark", product="image", estimated_cost_usd=budget.per_request
+        ) as record_cost:
             response, request_id = await call_with_retry(lambda: service.generate(request))
+            budget.settle(response, record_cost)
     except ProviderError as exc:
         await context_log(ctx, "error", f"Seedream generation failed: {exc.message}")
         return provider_error_result(exc)
@@ -408,33 +405,21 @@ def _preview(
     prompts: list[str],
     seeds: list[int | None],
 ) -> SeedreamGenerateOutput:
+    references = preview_references(images)
+    if input.safety_identifier is not None:
+        input = input.model_copy(update={"safety_identifier": "[REDACTED]"})
     requests = [
-        _redact(
-            build_seedream_request(input, caps, images, prompt=prompt, seed=seed).model_dump(
-                exclude_none=True
-            )
+        build_seedream_request(input, caps, references, prompt=prompt, seed=seed).model_dump(
+            exclude_none=True
         )
         for prompt, seed in zip(prompts, seeds, strict=True)
     ]
-    cost, source = seedream_cost_estimate(input, caps, len(prompts) * (input.max_images or 1))
+    budget = SeedreamBudget(input, caps)
     return SeedreamGenerateOutput(
         model=caps.model_id,
         created_at=datetime.now(UTC).isoformat(),
         dry_run=True,
         preview=SeedreamGeneratePreview(
-            requests=requests, estimated_cost_usd=cost, price_source=source
+            requests=requests, estimated_cost_usd=budget.total, price_source=budget.source
         ),
     )
-
-
-def _redact(body: dict[str, JsonValue]) -> dict[str, JsonValue]:
-    if "safety_identifier" in body:
-        body["safety_identifier"] = "[REDACTED]"
-    image = body.get("image")
-    if isinstance(image, str):
-        body["image"] = redact_media_url(image)
-    elif isinstance(image, list):
-        body["image"] = [
-            redact_media_url(item) if isinstance(item, str) else item for item in image
-        ]
-    return body

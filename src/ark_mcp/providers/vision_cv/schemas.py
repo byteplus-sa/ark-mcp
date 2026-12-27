@@ -1,9 +1,11 @@
 """Provider DTOs for the BytePlus Vision AI OmniHuman 2.0 API."""
 
 from datetime import datetime
-from typing import Annotated, Any, Literal
+from typing import Any, Literal
 
-from pydantic import AnyUrl, BaseModel, ConfigDict, Field, UrlConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from ark_mcp.security.url_policy import HttpsUrl as HttpsUrl
 
 SUCCESS_CODE = 10000
 CANCEL_NOT_ALLOWED_CODE = 50217
@@ -11,8 +13,6 @@ CONTENT_FILTER_CODE = 50510
 THROTTLE_CODES: frozenset[int] = frozenset({50429, 50430})
 INTERNAL_ERROR_CODES: frozenset[int] = frozenset({50500, 50501})
 PROMPT_MAX_LENGTH = 2000
-
-HttpsUrl = Annotated[AnyUrl, UrlConstraints(allowed_schemes=["https"])]
 
 OmniHumanTaskStatus = Literal[
     "queued", "running", "succeeded", "failed", "canceled", "expired", "not_found"

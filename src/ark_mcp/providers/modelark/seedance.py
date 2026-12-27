@@ -7,38 +7,16 @@ Retrieval, listing and deletion use
 
 from __future__ import annotations
 
-import json
-from typing import Any, cast
+from typing import Any
 
-import httpx
-
-from ark_mcp.domain.errors import NormalizedProviderError, ProviderError
 from ark_mcp.observability.logger import debug as log_debug
 from ark_mcp.providers.modelark.client import ModelArkGateway
 from ark_mcp.providers.modelark.schemas import (
     SeedanceContentItem,
     SeedanceCreateProviderRequest,
     SeedanceCreateProviderResponse,
+    data_uri_prefix,
 )
-
-
-def _parse_success_body(response: httpx.Response, operation: str) -> dict[str, Any]:
-    """Parse a success-path JSON body, raising ``ProviderError`` on malformed JSON."""
-    try:
-        return cast("dict[str, Any]", response.json())
-    except (json.JSONDecodeError, ValueError) as exc:
-        raise ProviderError(
-            NormalizedProviderError(
-                provider="modelark",
-                operation=operation,
-                http_status=response.status_code,
-                code="INVALID_RESPONSE",
-                message="ModelArk returned a non-JSON success response.",
-                request_id=ModelArkGateway.extract_request_id(response),
-                retryable=False,
-                ambiguous_completion=False,
-            )
-        ) from exc
 
 
 class SeedanceService:
@@ -54,25 +32,14 @@ class SeedanceService:
         Raises ``NormalizedProviderError`` on failure.
         """
         log_debug("seedance_create_task", model=request.model)
-        try:
-            response = await self._gateway.post(
-                "/contents/generations/tasks",
-                request.model_dump(exclude_none=True),
-            )
-        except httpx.TimeoutException:
-            raise ModelArkGateway.normalize_timeout("create_task") from None
-        except httpx.ConnectError as exc:
-            raise ModelArkGateway.normalize_connection_error("create_task", exc) from exc
-        except httpx.TransportError as exc:
-            raise ModelArkGateway.normalize_transport_error("create_task", exc) from exc
-
+        response, parsed = await self._gateway.post_model(
+            "/contents/generations/tasks",
+            request,
+            SeedanceCreateProviderResponse,
+            operation="create_task",
+            side_effect=True,
+        )
         request_id = ModelArkGateway.extract_request_id(response)
-
-        if response.status_code >= 400:
-            raise ModelArkGateway.normalize_error(response, "create_task")
-
-        body = _parse_success_body(response, "create_task")
-        parsed = SeedanceCreateProviderResponse.model_validate(body)
         log_debug(
             "seedance_create_task_complete",
             task_id=parsed.id,
@@ -95,47 +62,18 @@ class SeedanceService:
         if prompt:
             content.append(SeedanceContentItem(type="text", text=prompt))
 
-        if images:
-            for img in images:
-                url_value: str
-                if img.get("kind") == "base64" and img.get("data"):
-                    mime = img.get("mime_type", "image/png")
-                    url_value = f"data:{mime};base64,{img['data']}"
-                else:
-                    url_value = img.get("url", "")
-
+        for kind, items, default_role in (
+            ("image_url", images, None),
+            ("video_url", videos, "reference_video"),
+            ("audio_url", audios, "reference_audio"),
+        ):
+            for item in items or ():
+                url = item.get("url", "")
+                if item.get("kind") == "base64" and item.get("data"):
+                    url = data_uri_prefix(item, audio=kind == "audio_url") + item["data"]
                 content.append(
-                    SeedanceContentItem(
-                        type="image_url",
-                        image_url={"url": url_value},
-                        role=img.get("role"),
-                    )
-                )
-
-        if videos:
-            for vid in videos:
-                content.append(
-                    SeedanceContentItem(
-                        type="video_url",
-                        video_url={"url": vid.get("url", "")},
-                        role=vid.get("role", "reference_video"),
-                    )
-                )
-
-        if audios:
-            for aud in audios:
-                audio_url_value: str
-                if aud.get("kind") == "base64" and aud.get("data"):
-                    mime = aud.get("mime_type", "audio/mpeg")
-                    audio_url_value = f"data:{mime};base64,{aud['data']}"
-                else:
-                    audio_url_value = aud.get("url", "")
-
-                content.append(
-                    SeedanceContentItem(
-                        type="audio_url",
-                        audio_url={"url": audio_url_value},
-                        role=aud.get("role", "reference_audio"),
+                    SeedanceContentItem.model_validate(
+                        {"type": kind, "role": item.get("role", default_role), kind: {"url": url}}
                     )
                 )
 

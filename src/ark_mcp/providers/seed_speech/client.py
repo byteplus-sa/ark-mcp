@@ -7,42 +7,80 @@ request/response, error normalization, and diagnostic ``X-Tt-Logid`` capture.
 
 from __future__ import annotations
 
-import json
 from contextlib import asynccontextmanager
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from ark_mcp.config.env import get_settings
 from ark_mcp.domain.errors import NormalizedProviderError, ProviderError, ProviderName
 from ark_mcp.observability.logger import error as log_error
 from ark_mcp.observability.metrics import PROVIDER_DURATION, PROVIDER_REQUESTS
-from ark_mcp.providers.base import BaseHttpGateway
+from ark_mcp.providers.base import (
+    ApiKeyGateway,
+    parse_error_fields,
+    parse_retry_after,
+    safe_response_field,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     import httpx
 
+    from ark_mcp.config.env import Settings
 
-class SeedSpeechGateway(BaseHttpGateway):
-    """Authenticated HTTP client for Seed Speech API calls."""
+
+class SpeechHttpGateway(ApiKeyGateway):
+    """Shared diagnostic IDs and HTTP failures for Speech and ASR."""
 
     PROVIDER: ClassVar[ProviderName] = "seed-speech"
+    ERROR_EVENT: ClassVar[str] = "seed_speech_error"
 
-    def __init__(
-        self,
-        *,
-        api_key: str | None = None,
-        base_url: str | None = None,
-        timeout: float | None = None,
-        connect_timeout: float | None = None,
-    ) -> None:
-        settings = get_settings()
-        self._api_key = api_key or settings.seed_speech_api_key
-        self._base_url = (base_url or settings.seed_audio_base_url).rstrip("/")
-        self._timeout = timeout or settings.request_timeout_ms / 1000
-        self._connect_timeout = connect_timeout or settings.connect_timeout_ms / 1000
-        self._client: httpx.AsyncClient | None = None
+    @staticmethod
+    def extract_request_id(response: httpx.Response) -> str | None:
+        """Extract the diagnostic ``X-Tt-Logid`` from response headers."""
+        return safe_response_field(response, response.headers.get("X-Tt-Logid"))
+
+    extract_log_id = extract_request_id
+
+    @classmethod
+    def normalize_error(cls, response: httpx.Response, operation: str) -> ProviderError:
+        """Normalize an error HTTP response into a ``ProviderError``."""
+        log_id = cls.extract_log_id(response)
+        status = response.status_code
+
+        code, message = parse_error_fields(response)
+
+        retryable = status == 429 or status >= 500
+        retry_after = response.headers.get("Retry-After")
+
+        normalized = NormalizedProviderError(
+            provider=cls.PROVIDER,
+            operation=operation,
+            http_status=status,
+            code=code,
+            message=message or f"Seed Speech returned HTTP {status}.",
+            request_id=log_id,
+            retryable=retryable,
+            ambiguous_completion=status >= 500,
+            retry_after_seconds=parse_retry_after(retry_after),
+        )
+        log_error(
+            cls.ERROR_EVENT,
+            operation=operation,
+            http_status=status,
+            code=normalized.code,
+            retryable=retryable,
+            log_id=log_id,
+        )
+        return ProviderError(normalized)
+
+
+class SeedSpeechGateway(SpeechHttpGateway):
+    """Authenticated HTTP client for Seed Speech API calls."""
+
+    @staticmethod
+    def _defaults(settings: Settings) -> tuple[str, str]:
+        return settings.seed_speech_api_key, settings.seed_audio_base_url
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -88,53 +126,3 @@ class SeedSpeechGateway(BaseHttpGateway):
             PROVIDER_DURATION.labels(provider=self.PROVIDER, operation="synthesize_speech").observe(
                 perf_counter() - started
             )
-
-    @staticmethod
-    def extract_request_id(response: httpx.Response) -> str | None:
-        """Extract the diagnostic ``X-Tt-Logid`` from response headers."""
-        value = response.headers.get("X-Tt-Logid") or response.headers.get("x-tt-logid")
-        return str(value) if value is not None else None
-
-    extract_log_id = extract_request_id
-
-    @classmethod
-    def normalize_error(cls, response: httpx.Response, operation: str) -> ProviderError:
-        """Normalize an error HTTP response into a ``ProviderError``."""
-        log_id = cls.extract_log_id(response)
-        status = response.status_code
-
-        try:
-            body = response.json()
-        except json.JSONDecodeError:
-            body = {"message": response.text}
-
-        code = str(body.get("code", "")) if isinstance(body, dict) else ""
-        message = body.get("message", str(body)) if isinstance(body, dict) else str(body)
-
-        retryable = status == 429 or status >= 500
-        retry_after = response.headers.get("Retry-After")
-        try:
-            retry_after_seconds = float(retry_after) if retry_after is not None else None
-        except ValueError:
-            retry_after_seconds = None
-
-        normalized = NormalizedProviderError(
-            provider=cls.PROVIDER,
-            operation=operation,
-            http_status=status,
-            code=code or None,
-            message=message,
-            request_id=log_id,
-            retryable=retryable,
-            ambiguous_completion=status >= 500,
-            retry_after_seconds=retry_after_seconds,
-        )
-        log_error(
-            "seed_speech_error",
-            operation=operation,
-            http_status=status,
-            code=normalized.code,
-            retryable=retryable,
-            log_id=log_id,
-        )
-        return ProviderError(normalized)

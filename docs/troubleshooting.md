@@ -76,7 +76,10 @@ another billable call. A local configuration check does not prove activation.
 
 Provider output URLs expire:
 
-- **Seed Audio**: 2 hours
+- **Seed Audio 1.0** returns links valid for about 2 hours. Seed Audio 1.5
+  leaves the expiry unset.
+- **OmniHuman** estimates one hour from each successful poll. A new poll
+  does not guarantee a new link.
 - **Seedream**: 24 hours
 - **Seedance**: 24 hours (video and last-frame)
 
@@ -88,6 +91,11 @@ If you set `persist=False`, the tool returns the raw provider URL which
 will expire. Use the artifact resource instead.
 
 ### Artifact has `persistence_error`
+
+For **OmniHuman**, check the poll result's top-level `persistence_issue`.
+If `persistence="failed"` and the issue is retryable, run `omnihuman_get_task`
+as a background job with `persist_output=true` for the same task. This
+retains the Vision-specific host checks and avoids another generation.
 
 An `ArtifactRef` with `persistence_error` means the output was generated and
 billed but could not be stored durably (after download retries). The call

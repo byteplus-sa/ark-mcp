@@ -66,9 +66,18 @@ class ObjectStorageGateway(Protocol):
         ...
 
 
+def require_object_storage(settings: Settings) -> None:
+    """Raise when no object storage backend is configured."""
+    if not settings.has_object_storage:
+        raise ValueError(
+            "Object storage is not configured. Set TOS_* or S3_* credentials and "
+            "OBJECT_STORAGE_BACKEND (tos|s3)."
+        )
+
+
 def make_object_storage_gateway(settings: Settings | None = None) -> ObjectStorageGateway:
     """Return the configured object-storage gateway (tos or s3)."""
-    from ark_mcp.config.env import get_settings
+    from ark_mcp.config.env import get_settings, use_settings
 
     settings = settings or get_settings()
     if settings.object_storage_backend == "s3":
@@ -80,7 +89,8 @@ def make_object_storage_gateway(settings: Settings | None = None) -> ObjectStora
         from ark_mcp.providers.s3.client import S3Gateway
 
         log_info("object_storage_backend", backend="s3")
-        return S3Gateway()
+        with use_settings(settings):
+            return S3Gateway()
     if not settings.has_tos:
         raise ValueError(
             "TOS object storage selected but TOS credentials are not configured. "
@@ -89,4 +99,5 @@ def make_object_storage_gateway(settings: Settings | None = None) -> ObjectStora
     from ark_mcp.providers.tos.client import TosGateway
 
     log_info("object_storage_backend", backend="tos")
-    return TosGateway()
+    with use_settings(settings):
+        return TosGateway()

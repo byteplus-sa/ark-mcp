@@ -24,7 +24,7 @@ stdio for administration. Provider keys stay on the server. Setup and rotation:
 | **Seed Audio 1.0** | `seed_audio_generate` | audio artifact in the result | `BYTEPLUS_SEED_SPEECH_API_KEY` |
 | **Seed Audio 1.5** | `seed_audio_generate` | audio tracks, optional video artifact and subtitle links | `BYTEPLUS_MODELARK_API_KEY` |
 | **Seed TTS 3.0** text-to-speech | `seed_tts_generate` | complete persisted audio in the result | Same Seed Speech key and `BYTEPLUS_SEED_AUDIO_BASE_URL` |
-| **OmniHuman 2.0** avatar video | `omnihuman_create_task` | `omnihuman_get_task`, `omnihuman_cancel_task` | `BYTEPLUS_OMNIHUMAN_ENABLED=true` + `BYTEPLUS_CV_API_KEY` |
+| **OmniHuman 2.0** avatar video | `omnihuman_create_task` | `omnihuman_get_task`, `omnihuman_cancel_task` | `BYTEPLUS_OMNIHUMAN_ENABLED=true` with [Vision AI bearer or signing credentials](references/tool-reference.md#omnihuman) |
 | **Understanding** | `seed_understand`, `seed_audio_understand` | answer in the result | `BYTEPLUS_MODELARK_API_KEY` |
 | **Speech-to-text** | `speech_to_text` | transcript in the result | `BYTEPLUS_SEED_SPEECH_API_KEY` |
 | **Object storage** | `media_upload`, `media_presign` | URLs in the result | TOS or S3 credentials |
@@ -116,17 +116,23 @@ flowchart LR
   `seed` is the base seed (`N, N+1, ...`); `max_images` and `variations > 1`
   are mutually exclusive.
 - `dry_run` returns `preview` (request bodies, cost estimate) and bills nothing.
-  Video estimates are static and do not account for resolution or duration.
-  Both 2.6 variants and 2.5 Flash reuse the static 2.5 per-task fallback.
+  For [Seedance estimates](references/tool-reference.md#video-pricing), specify
+  a fixed ratio and duration when supported. Video references and adaptive
+  settings can produce a low flat estimate. Both 2.6 models have their own
+  resolution-specific rates. Poll each task with `gen_task_get` so reported
+  usage can update eligible reservations.
 
 ### Seed Audio
 
 - Omit `model` for Seed Audio 1.0 through Seed Speech. Select
   `model="dola-seed-audio-1-5-261128"` for Seed Audio 1.5 through ModelArk.
 - Seed Audio 1.5 supports text or media-guided generation, stem separation,
-  and video translation or dubbing. It accepts one generation per job. Read
+  and video translation or dubbing. It accepts one generation per job.
+  Use HTTPS or Base64 for audio and image references. Only 1.0 can resolve
+  private `asset://` references in experimental resolve mode. Read
   each returned audio track, video artifact, and subtitle link from the
-  background job result.
+  background job result. For dubbing, set `dubbing_config.target_language`
+  and omit `source_language`. ModelArk detects the source automatically.
   See [tool-reference.md](references/tool-reference.md#seed-audio).
 
 ### Seed TTS
@@ -162,7 +168,8 @@ flowchart LR
   [Draft mode](references/tool-reference.md#draft-mode-regular-25-only).
 - For frame inputs, use one `first_frame` and optionally one `last_frame`.
   Do not combine them with reference images, videos or audio. A bare image
-  URL selects `reference_image`.
+  URL selects `reference_image`. Omit `omni_reference_task_type` and leave
+  `ratio` unset or `adaptive`.
 - Video references must be public HTTPS URLs (or `asset://`); use
   `media_upload` for local files.
 - Refer to `asset://` references in prompts as "Image 1", "Video 1" by position.

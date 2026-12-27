@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import unicodedata
 from typing import Literal
 from uuid import uuid4
 
@@ -23,6 +24,7 @@ from ark_mcp.domain.tts import (
 from ark_mcp.providers.seed_speech.client import SeedSpeechGateway
 from ark_mcp.providers.seed_speech.seed_tts import SeedTtsService
 from ark_mcp.runtime import billed_provider_slot, get_principal, get_runtime
+from ark_mcp.tools._catalog import tool_annotations
 from ark_mcp.tools._cost import log_cost_estimate
 from ark_mcp.tools._errors import provider_error_result
 from ark_mcp.tools._local_export import local_export, output_path_field, overwrite_field
@@ -135,6 +137,18 @@ class SeedTtsGenerateOutput(BaseModel):
     provider_log_id: str | None = Field(None, description="Provider X-Tt-Logid, if returned.")
 
 
+def _billable_characters(text: str) -> int:
+    """Count Han ideographs twice and every other code point once, including SSML."""
+    if text.isascii():
+        return len(text)
+    return len(text) + sum(
+        unicodedata.name(char, "").startswith(
+            ("CJK UNIFIED IDEOGRAPH-", "CJK COMPATIBILITY IDEOGRAPH-")
+        )
+        for char in text
+    )
+
+
 @local_export("artifact")
 async def seed_tts_generate(
     input: SeedTtsGenerateInput, ctx: Context
@@ -157,7 +171,7 @@ async def seed_tts_generate(
     body["output_format"] = output_format.model_dump(exclude_none=True)
     request_id = str(uuid4())
     estimated_cost = log_cost_estimate(
-        product="tts", variations=1, characters=len(input.text or input.ssml or "")
+        product="tts", variations=1, characters=_billable_characters(input.text or input.ssml or "")
     )
     service = SeedTtsService(
         SeedSpeechGateway(
@@ -203,9 +217,4 @@ async def seed_tts_generate(
     )
 
 
-TOOL_ANNOTATIONS = {
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": False,
-    "openWorldHint": True,
-}
+TOOL_ANNOTATIONS = tool_annotations()

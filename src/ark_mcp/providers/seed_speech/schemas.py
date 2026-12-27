@@ -3,11 +3,11 @@
 Provider DTOs for the Seed Audio 1.0 API — ``POST /api/v3/tts/create``.
 """
 
-from __future__ import annotations
-
 from typing import Any
 
 from pydantic import BaseModel, Field
+
+from ark_mcp.providers.audio_usage import DurationSeconds
 
 
 class SeedAudioReferenceItem(BaseModel):
@@ -56,7 +56,7 @@ class SeedAudioProviderResponse(BaseModel):
     code: int = 0
     message: str = ""
     audio: str | None = None  # Base64
-    duration: float | None = None
-    original_duration: float | None = None
+    duration: DurationSeconds = None
+    original_duration: DurationSeconds = None
     url: str | None = None
     subtitle: SeedAudioSubtitle | None = None

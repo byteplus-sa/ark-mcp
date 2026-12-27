@@ -8,8 +8,10 @@ Model discovery with `ark_list_models`, how the server binds model IDs to famili
   fresh snapshot exists; unmatched or stale prices are null. `pricing_status`
   and `pricing_note` explain availability. Discovery never calls the provider.
   AK/SK and `BYTEPLUS_MODELARK_PRICING_REFRESH_SECONDS>0` enable the background
-  refresher. Image/understanding estimates use recognized fresh rates; other
-  estimates and unknown endpoint IDs retain built-in fallback rates.
+  refresher. Image, understanding and supported Seedance estimates use
+  recognized fresh rates. Custom Seedance endpoints use fixed estimates.
+  Seed Audio 1.5 uses a fresh per-minute rate for the requested operation
+  when settling provider usage.
 
 **Call it before any generation or understanding tool.** It is read-only and idempotent, needs no auth scope, and **makes no provider calls**; it reads the server's own configuration.
 
@@ -113,8 +115,7 @@ Flash request creates an ordinary video. See the [create API](https://ai.byteplu
 - **Audio-only input** means audio references may be the only media input; on 2.0 families an audio reference needs an image or video alongside it.
 
 **Choosing a model.** Regular 2.5 and 2.6 support 4K. Use regular 2.5 for Draft.
-Video estimates use a static per-task fallback for both generations, including
-Flash, regardless of resolution or duration.
+2.5 Flash shares the 2.5 reference/edit/extend features up to 30 s at 480p/720p but rejects Draft requests. Use 2.0 when its legacy behavior is needed, or Fast/Mini for speed and lower cost. Compare [video estimates](tool-reference.md#video-pricing) using the same duration, aspect ratio and resolution. 2.6 Flash uses a separate rate for each resolution, including 480p. A flat fallback can mask price differences.
 
 **Draft mode on regular 2.5.** Use `draft: true` for a 480p preview, with resolution omitted or set to `480p`. Once a Draft succeeds, pass its `draft_task_id` with `resolution="4k"` for a 4K final. Omitted resolution defaults to 1080p. Discovery reports the accepted values in `video.draft_final_resolutions` and the default in `video.draft_final_resolution`. The caller must own the Draft, and the ID expires 14 days after creation (7 days if created before 2026-10-28 10:00 UTC+8). See the [Draft request fields](tool-reference.md#draft-mode-regular-25-only) and [polling guidance](polling-and-artifacts.md).
 

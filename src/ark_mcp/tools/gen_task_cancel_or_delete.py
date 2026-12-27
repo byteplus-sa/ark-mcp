@@ -26,6 +26,7 @@ from ark_mcp.observability.logger import warning as log_warning
 from ark_mcp.providers.modelark.generation_tasks import GenerationTaskService
 from ark_mcp.providers.retry import call_with_retry
 from ark_mcp.runtime import get_principal, get_runtime
+from ark_mcp.tools._catalog import tool_annotations
 from ark_mcp.tools._errors import provider_error_result
 from ark_mcp.tools._task_execution import context_log
 
@@ -177,10 +178,4 @@ async def gen_task_cancel_or_delete(
     )
 
 
-# Tool annotation constants — camelCase per MCP specification.
-TOOL_ANNOTATIONS = {
-    "readOnlyHint": False,
-    "destructiveHint": True,
-    "idempotentHint": False,
-    "openWorldHint": True,
-}
+TOOL_ANNOTATIONS = tool_annotations(destructive=True)

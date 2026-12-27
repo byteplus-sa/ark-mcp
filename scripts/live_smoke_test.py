@@ -9,9 +9,9 @@ Exercises the full tool handler path for all three products:
    poll until succeeded, persist video
 
 All artifacts are saved locally in .artifacts/ and verified retrievable
-via the seed-media:// resource template.
+through the configured artifact store.
 
-Cost: ~$0.02 (image) + ~$0.003 (audio) + ~$0.05-0.10 (short 480p video)
+Use --minimal to reuse the first image and shorten the paid generations.
 """
 
 from __future__ import annotations
@@ -24,27 +24,26 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import truststore
-
-truststore.inject_into_ssl()
-
-from _smoke_context import SmokeClient, require_tool_success, smoke_session  # noqa: E402
-
-from ark_mcp.config.env import get_settings  # noqa: E402
-from ark_mcp.tools.gen_task_get import (  # noqa: E402
-    GenTaskGetInput,
-    GenTaskGetOutput,
+from _smoke_context import (
+    SHORT_SPEECH,
+    SmokeClient,
+    header,
+    image_size,
+    run_cli,
+    save_artifact,
+    smoke_session,
 )
-from ark_mcp.tools.seed_audio_generate import (  # noqa: E402
+
+from ark_mcp.config.env import get_settings
+from ark_mcp.tools.seed_audio_generate import (
     SeedAudioGenerateInput,
     SeedAudioGenerateOutput,
 )
-from ark_mcp.tools.seedance_create_task import (  # noqa: E402
+from ark_mcp.tools.seedance_create_task import (
     SeedanceCreateTaskInput,
     SeedanceCreateTaskOutput,
-    SeedanceImageInput,
 )
-from ark_mcp.tools.seedream_generate_image import (  # noqa: E402
+from ark_mcp.tools.seedream_generate_image import (
     SeedreamGenerateInput,
     SeedreamGenerateOutput,
 )
@@ -56,30 +55,27 @@ if TYPE_CHECKING:
 ARTIFACTS_DIR = Path(".artifacts")
 
 
-def header(title: str) -> None:
-    print(f"\n{'=' * 60}")
-    print(f"  {title}")
-    print(f"{'=' * 60}\n")
-
-
-async def test_image_generation(ctx: SmokeClient, store: ArtifactStore) -> dict[str, str]:
+async def test_image_generation(
+    ctx: SmokeClient, store: ArtifactStore, *, minimal: bool = False
+) -> dict[str, str]:
     """Generate an image via seedream_generate_image and verify the artifact."""
     header("Seedream: Image Generation")
     print("Generating image: 'A serene mountain landscape at sunset, digital art'...")
     print(f"  Model: {get_settings().seedream_default_model}")
-    print("  Size: 1024x1024")
+    size = image_size(minimal)
+    print(f"  Size: {size}")
 
-    result = require_tool_success(
-        await ctx.call(
-            "seedream_generate_image",
-            SeedreamGenerateInput(
-                prompt="A serene mountain landscape at sunset, digital art",
-                size="1024x1024",
-                response_format="url",
-                persist=True,
-            ),
-            SeedreamGenerateOutput,
-        )
+    result = await ctx.call(
+        "seedream_generate_image",
+        SeedreamGenerateInput.model_validate(
+            {
+                "prompt": "A serene mountain landscape at sunset, digital art",
+                "size": size,
+                "response_format": "url",
+                "persist": True,
+            }
+        ),
+        SeedreamGenerateOutput,
     )
 
     print(f"\n  Provider: {result.provider}")
@@ -89,72 +85,60 @@ async def test_image_generation(ctx: SmokeClient, store: ArtifactStore) -> dict[
     print(f"  Item errors: {len(result.item_errors)}")
     print(f"  Usage: {result.usage.model_dump() if result.usage else None}")
 
-    assert len(result.artifacts) >= 1, "Expected at least 1 artifact"
+    if (
+        result.item_errors
+        or len(result.artifacts) != 1
+        or result.artifacts[0].media_type != "image"
+    ):
+        raise ValueError("Expected exactly one generated image.")
     artifact = result.artifacts[0]
     print(f"\n  Artifact ID: {artifact.id}")
-    print(f"  Artifact URI: {artifact.uri}")
     print(f"  Media type: {artifact.media_type}")
     print(f"  MIME: {artifact.mime_type}")
     print(f"  Bytes: {artifact.bytes}")
     print(f"  SHA-256: {artifact.sha256}")
 
-    # Verify the artifact is retrievable from the store.
-    stored = await store.get(artifact.id)
-    assert len(stored.data) > 0, "Artifact data should not be empty"
-    print(f"  Verified: artifact retrieved from store ({len(stored.data)} bytes)")
-
-    # Save a copy for easy viewing.
-    ext = artifact.mime_type.split("/")[-1]
-    output_path = ARTIFACTS_DIR / f"smoke_test_image.{ext}"
-    output_path.write_bytes(stored.data)
-    print(f"  Saved copy: {output_path}")
+    await save_artifact(store, artifact, ARTIFACTS_DIR, "smoke_test_image")
 
     return {"image": artifact.id}
 
 
-async def test_audio_generation(ctx: SmokeClient, store: ArtifactStore) -> dict[str, str]:
+async def test_audio_generation(
+    ctx: SmokeClient, store: ArtifactStore, *, minimal: bool = False
+) -> dict[str, str]:
     """Generate audio via seed_audio_generate and verify the artifact."""
     header("Seed Audio: Audio Generation")
-    print("Generating audio: 'Welcome to the Ark Seed Multimodal MCP Server...'")
 
-    result = require_tool_success(
-        await ctx.call(
-            "seed_audio_generate",
-            SeedAudioGenerateInput(
-                text_prompt=(
+    result = await ctx.call(
+        "seed_audio_generate",
+        SeedAudioGenerateInput.model_validate(
+            {
+                "text_prompt": SHORT_SPEECH
+                if minimal
+                else (
                     "Welcome to the Ark Seed Multimodal MCP Server. "
                     "This is a live smoke test of the Seed Audio generation tool. "
                     "The generated audio is persisted as a durable artifact."
                 ),
-                persist=True,
-            ),
-            SeedAudioGenerateOutput,
-        )
+                "persist": True,
+            }
+        ),
+        SeedAudioGenerateOutput,
     )
 
     print(f"\n  Provider: {result.provider}")
     print(f"  Model: {result.model}")
     print(f"  Duration: {result.duration_seconds}s")
     print(f"  Billing duration: {result.billing_duration_seconds}s")
-    print(f"  Provider log ID: {result.provider_log_id}")
-
-    assert result.artifact is not None, "Expected an artifact"
+    if result.artifact is None or result.artifact.media_type != "audio":
+        raise ValueError("Expected one audio artifact.")
     artifact = result.artifact
     print(f"\n  Artifact ID: {artifact.id}")
-    print(f"  Artifact URI: {artifact.uri}")
     print(f"  Media type: {artifact.media_type}")
     print(f"  MIME: {artifact.mime_type}")
     print(f"  Bytes: {artifact.bytes}")
 
-    # Verify retrieval.
-    stored = await store.get(artifact.id)
-    assert len(stored.data) > 0, "Audio artifact should not be empty"
-    print(f"  Verified: artifact retrieved from store ({len(stored.data)} bytes)")
-
-    # Save a copy.
-    output_path = ARTIFACTS_DIR / "smoke_test_audio.wav"
-    output_path.write_bytes(stored.data)
-    print(f"  Saved copy: {output_path}")
+    await save_artifact(store, artifact, ARTIFACTS_DIR, "smoke_test_audio")
 
     return {"audio": artifact.id}
 
@@ -162,65 +146,75 @@ async def test_audio_generation(ctx: SmokeClient, store: ArtifactStore) -> dict[
 async def test_video_generation_with_image(
     ctx: SmokeClient,
     runtime: RuntimeServices,
+    *,
+    minimal: bool = False,
+    reference_id: str | None = None,
 ) -> dict[str, str]:
     """Create a Seedance video task using a generated image as reference."""
     header("Seedance: Video Generation (with generated image)")
 
-    # Step 1: Generate a reference image.
-    print("Step 1: Generating reference image...")
-    image_result = require_tool_success(
-        await ctx.call(
+    if minimal:
+        if not reference_id:
+            raise ValueError("Missing verified reference image.")
+    else:
+        print("Step 1: Generating reference image...")
+        image_result = await ctx.call(
             "seedream_generate_image",
-            SeedreamGenerateInput(
-                prompt="A fluffy orange cat sitting on a garden path, photorealistic",
-                size="1024x1024",
-                response_format="b64_json",
-                persist=True,
+            SeedreamGenerateInput.model_validate(
+                {
+                    "prompt": "A fluffy orange cat sitting on a garden path, photorealistic",
+                    "size": "1024x1024",
+                    "response_format": "b64_json",
+                    "persist": True,
+                }
             ),
             SeedreamGenerateOutput,
         )
-    )
-
-    assert len(image_result.artifacts) >= 1
-    image_artifact = image_result.artifacts[0]
-    print(f"  Reference image generated: {image_artifact.id}")
+        if image_result.item_errors or len(image_result.artifacts) != 1:
+            raise ValueError("Expected exactly one reference image.")
+        reference_id = image_result.artifacts[0].id
 
     # Get the image data as base64 for Seedance input.
     store = runtime.artifact_store
-    stored_image = await store.get(image_artifact.id)
+    stored_image = await store.get(reference_id)
+    if not stored_image.data or stored_image.media_type != "image":
+        raise ValueError("Invalid reference image.")
     image_b64 = base64.b64encode(stored_image.data).decode()
 
     # Step 2: Create the video task using the generated image.
     print("\nStep 2: Creating Seedance video task...")
     print(f"  Model: {get_settings().seedance_default_model}")
     print("  Resolution: 480p")
-    print("  Duration: 5s")
+    print(f"  Duration: {4 if minimal else 5}s")
 
-    create_result = require_tool_success(
-        await ctx.call(
-            "seedance_create_task",
-            SeedanceCreateTaskInput(
-                prompt="The cat walks forward through the garden, gentle movement, warm sunlight",
-                images=[
-                    SeedanceImageInput(
-                        kind="base64",
-                        data=image_b64,
-                        mime_type="image/png",
-                        role="reference_image",
-                    )
+    create_result = await ctx.call(
+        "seedance_create_task",
+        SeedanceCreateTaskInput.model_validate(
+            {
+                "prompt": "Clouds drift slowly over the mountains."
+                if minimal
+                else "The cat walks forward through the garden, gentle movement, warm sunlight",
+                "images": [
+                    {
+                        "kind": "base64",
+                        "data": image_b64,
+                        "mime_type": stored_image.mime_type,
+                        "role": "reference_image",
+                    }
                 ],
-                resolution="480p",
-                duration=5,
-            ),
-            SeedanceCreateTaskOutput,
-        )
+                "resolution": "480p",
+                "duration": 4 if minimal else 5,
+                "generate_audio": False if minimal else None,
+                "ratio": "16:9" if minimal else None,
+            }
+        ),
+        SeedanceCreateTaskOutput,
     )
 
-    task_id = create_result.tasks[0].task_id
-    if task_id is None:
-        print(f"\n  Submission failed: {create_result.tasks[0].error}")
+    ids = ctx.submitted_ids(ARTIFACTS_DIR, create_result, 1)
+    if not ids:
         return {"video": "submission_failed"}
-    ctx.save_provider_ids(ARTIFACTS_DIR, [task_id])
+    task_id = ids[0]
     print(f"\n  Task ID: {task_id}")
     print(f"  Submitted: {create_result.submitted}")
     print(f"  Poll after: {create_result.recommended_poll_after_ms}ms")
@@ -229,21 +223,14 @@ async def test_video_generation_with_image(
     print("\nStep 3: Polling for completion...")
     max_wait_seconds = 300  # 5 minutes max
     poll_interval = 10  # seconds
-    start_time = time.time()
+    start_time = time.monotonic()
 
     final_result = None
-    while time.time() - start_time < max_wait_seconds:
-        elapsed = int(time.time() - start_time)
+    while time.monotonic() - start_time < max_wait_seconds:
+        elapsed = int(time.monotonic() - start_time)
         print(f"  [{elapsed}s] Polling task {task_id}...")
 
-        result = require_tool_success(
-            await ctx.call(
-                "gen_task_get",
-                GenTaskGetInput(task_ids=[task_id]),
-                GenTaskGetOutput,
-                background=False,
-            )
-        ).tasks[0]
+        result = await ctx.video_status(task_id)
 
         print(f"  [{elapsed}s] Status: {result.status}")
 
@@ -263,37 +250,22 @@ async def test_video_generation_with_image(
     print(f"  Created: {final_result.created_at}")
     print(f"  Updated: {final_result.updated_at}")
 
-    if final_result.error:
-        print(f"  Error: {final_result.error}")
-
-    if final_result.status == "succeeded":
-        final_result = (
-            await ctx.call(
-                "gen_task_get",
-                GenTaskGetInput(task_ids=[task_id], persist_output=True),
-                GenTaskGetOutput,
-            )
-        ).tasks[0]
+    if final_result.status != "succeeded" or final_result.error:
+        return {"video": "failed"}
+    final_result = await ctx.video_status(task_id, persist=True)
+    if final_result.status != "succeeded" or final_result.error:
+        return {"video": "failed"}
 
     artifact = next(
         (output.artifact for output in final_result.outputs if output.role == "video"), None
     )
-    if artifact:
+    if artifact and artifact.media_type == "video":
         print(f"\n  Video artifact ID: {artifact.id}")
-        print(f"  Video artifact URI: {artifact.uri}")
         print(f"  Media type: {artifact.media_type}")
         print(f"  MIME: {artifact.mime_type}")
         print(f"  Bytes: {artifact.bytes}")
 
-        # Verify retrieval.
-        stored = await store.get(artifact.id)
-        assert len(stored.data) > 0, "Video artifact should not be empty"
-        print(f"  Verified: artifact retrieved from store ({len(stored.data)} bytes)")
-
-        # Save a copy.
-        output_path = ARTIFACTS_DIR / "smoke_test_video.mp4"
-        output_path.write_bytes(stored.data)
-        print(f"  Saved copy: {output_path}")
+        await save_artifact(store, artifact, ARTIFACTS_DIR, "smoke_test_video")
 
         return {"video": artifact.id}
 
@@ -304,10 +276,7 @@ async def test_video_generation_with_image(
     if last_frame:
         artifact = last_frame
         print(f"\n  Last frame artifact ID: {artifact.id}")
-        stored = await store.get(artifact.id)
-        output_path = ARTIFACTS_DIR / "smoke_test_last_frame.jpg"
-        output_path.write_bytes(stored.data)
-        print(f"  Saved copy: {output_path}")
+        await save_artifact(store, artifact, ARTIFACTS_DIR, "smoke_test_last_frame")
 
     return {"video": final_result.status}
 
@@ -315,38 +284,38 @@ async def test_video_generation_with_image(
 async def verify_artifacts(artifact_ids: dict[str, str], store: ArtifactStore) -> bool:
     """Verify all expected artifacts are retrievable from the store."""
     header("Artifact Verification")
-    all_verified = True
+    all_verified = bool(artifact_ids)
 
     for media_type, artifact_id in artifact_ids.items():
-        if artifact_id in ("skipped", "timeout") or artifact_id.startswith("failed"):
-            print(f"  {media_type}: SKIPPED ({artifact_id})")
+        if artifact_id in {
+            "skipped",
+            "timeout",
+            "submission_failed",
+            "expired",
+            "cancelled",
+            "succeeded",
+        } or artifact_id.startswith("failed"):
+            print(f"  {media_type}: No verified artifact ({artifact_id})")
+            all_verified = False
             continue
 
         print(f"  {media_type}: Retrieving artifact {artifact_id}...")
         try:
             artifact = await store.get(artifact_id)
+            if not artifact.data or artifact.media_type != media_type:
+                raise ValueError("Empty artifact or unexpected media type.")
             print(f"    Data: {len(artifact.data)} bytes")
             print(f"    MIME: {artifact.mime_type}")
             print(f"    Media type: {artifact.media_type}")
             print("    PASS")
         except Exception as exc:
-            print(f"    FAIL: {exc}")
+            print(f"    FAIL: {type(exc).__name__}")
             all_verified = False
-
-    # List all artifacts on disk.
-    print("\n  Artifacts on disk:")
-    if ARTIFACTS_DIR.exists():
-        for path in sorted(ARTIFACTS_DIR.rglob("*")):
-            if path.is_file() and not path.name.startswith("."):
-                size_kb = path.stat().st_size / 1024
-                print(f"    {path} ({size_kb:.1f} KB)")
-    else:
-        print("    (none)")
 
     return all_verified
 
 
-async def main() -> int:
+async def main(minimal: bool = False) -> int:
     header("Ark Seed MCP — Live Smoke Test")
     print(f"Timestamp: {datetime.now(UTC).isoformat()}")
     print(f"Artifacts dir: {ARTIFACTS_DIR.resolve()}")
@@ -357,41 +326,33 @@ async def main() -> int:
     print(f"Seedream model: {settings.seedream_default_model}")
     print(f"Seedance model: {settings.seedance_default_model}")
 
+    if minimal and not (settings.has_modelark and settings.has_seed_audio):
+        print("Minimal smoke requires ModelArk and Seed Speech credentials.")
+        return 1
     ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 
     results: dict[str, str] = {}
     async with smoke_session(settings) as (ctx, runtime):
-        # 1. Image generation
-        try:
-            results.update(await test_image_generation(ctx, runtime.artifact_store))
-        except Exception as exc:
-            print(f"\n  IMAGE FAILED: {exc}")
-            import traceback
+        for media_type, check in (
+            ("image", test_image_generation),
+            ("audio", test_audio_generation),
+            ("video", None),
+        ):
+            try:
+                if check is not None:
+                    results.update(await check(ctx, runtime.artifact_store, minimal=minimal))
+                else:
+                    results.update(
+                        await test_video_generation_with_image(
+                            ctx, runtime, minimal=minimal, reference_id=results.get("image")
+                        )
+                    )
+            except Exception as exc:
+                print(f"  {media_type} failed ({type(exc).__name__})")
+                results[media_type] = "failed"
+                if minimal:
+                    break
 
-            traceback.print_exc()
-            results["image"] = "failed"
-
-        # 2. Audio generation
-        try:
-            results.update(await test_audio_generation(ctx, runtime.artifact_store))
-        except Exception as exc:
-            print(f"\n  AUDIO FAILED: {exc}")
-            import traceback
-
-            traceback.print_exc()
-            results["audio"] = "failed"
-
-        # 3. Video generation (uses the generated image as reference)
-        try:
-            results.update(await test_video_generation_with_image(ctx, runtime))
-        except Exception as exc:
-            print(f"\n  VIDEO FAILED: {exc}")
-            import traceback
-
-            traceback.print_exc()
-            results["video"] = "failed"
-
-        # 4. Verify all artifacts
         artifacts_verified = await verify_artifacts(results, runtime.artifact_store)
 
     # Summary
@@ -400,16 +361,9 @@ async def main() -> int:
         print(f"  {media_type}: {status}")
 
     expected_media = {"image", "audio", "video"}
-    successful = (
-        artifacts_verified
-        and set(results) == expected_media
-        and all(
-            status not in {"failed", "timeout", "cancelled", "expired"}
-            for status in results.values()
-        )
-    )
+    successful = artifacts_verified and set(results) == expected_media
     return 0 if successful else 1
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    sys.exit(run_cli(main))

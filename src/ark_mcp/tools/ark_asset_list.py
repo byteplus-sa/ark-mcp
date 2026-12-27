@@ -10,6 +10,7 @@ from ark_mcp.domain.errors import ProviderError
 from ark_mcp.providers.modelark.assets import AssetService
 from ark_mcp.tools._asset_models import AssetListInput, AssetPage
 from ark_mcp.tools._asset_shared import asset_call, lookup_each, retrying
+from ark_mcp.tools._catalog import tool_annotations
 from ark_mcp.tools._errors import provider_error_result
 
 
@@ -48,9 +49,4 @@ async def ark_asset_list(input: AssetListInput, ctx: Context) -> AssetPage | Too
         return provider_error_result(exc)
 
 
-TOOL_ANNOTATIONS = {
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": True,
-}
+TOOL_ANNOTATIONS = tool_annotations(read_only=True, idempotent=True)

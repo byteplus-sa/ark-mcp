@@ -39,7 +39,7 @@ verification is implemented in `src/ark_mcp/security/http_auth.py`.
 flowchart LR
     C["MCP clients"] -->|"HTTPS + shared bearer key"| P["Caddy: TLS on 443"]
     P -->|"HTTP, internal network"| S["ark-mcp: hash verification, fixed scopes, team budget"]
-    S -->|"API keys (server-side only)"| B["BytePlus<br/>ModelArk / Seed Speech / Vision AI"]
+    S -->|"Provider credentials (server-side only)"| B["BytePlus<br/>ModelArk / Seed Speech / Vision AI"]
     S -->|"internal-only network"| R[("Redis<br/>background jobs")]
     S --- V[("ark-state volume<br/>runtime.sqlite3 + artifacts")]
 ```

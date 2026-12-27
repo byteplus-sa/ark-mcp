@@ -1,8 +1,8 @@
 # Durable Artifacts
 
-Provider media URLs expire — 2 hours for Seed Audio 1.0, 24 hours for image/video —
-so the server persists every generated output to a local store and
-re-exposes it as a stable MCP resource `seed-media://artifacts/{artifact_id}`.
+Provider media URLs expire. By default the server saves generated media in
+the artifact store and exposes it as a stable MCP resource
+`seed-media://artifacts/{artifact_id}`.
 This document describes the artifact store, its lifecycle, and the
 ownership model.
 
@@ -18,7 +18,7 @@ See [Seed TTS 3.0](seed-tts.md).
 
 | Concept | Where | Default | Meaning |
 |---|---|---|---|
-| **Provider URL expiry** (`source_expires_at`) | on `ArtifactRef` | 2h (Seed Audio 1.0) / 24h (image/video); none for Seed TTS | how long the original provider URL is valid |
+| **Provider URL expiry** (`source_expires_at`) | On `ArtifactRef` or the OmniHuman poll result | 2h for Seed Audio 1.0, 24h for Seedream and Seedance, about 1h for OmniHuman, none for Seed TTS | Estimated lifetime of the original provider link |
 | **Local artifact TTL** (`expires_at`) | on `ArtifactRef`, from `ARTIFACT_TTL_SECONDS` | 604800 (7 days), must be `> 0` | how long the persisted copy is kept |
 
 Seed Audio 1.5 persists returned audio tracks and requested video by default.
@@ -48,7 +48,7 @@ artifacts **sharded by the first 2 characters of the UUIDv4 id**:
 ```text
 <artifact_dir>/
 └── <id[:2]>/
-    ├── <id>                 # raw media bytes
+    ├── <id>[.<ext>]         # raw media bytes, with a known MIME extension when available
     └── <id>.meta.json       # ArtifactMetadata sidecar
 ```
 
@@ -58,6 +58,10 @@ artifacts **sharded by the first 2 characters of the UUIDv4 id**:
   (path-traversal guard).
 - Writes are **atomic** (`_atomic_write`): `tempfile.mkstemp` in the shard
   dir, then `os.replace`; on any exception the temp file is unlinked.
+- The store publishes the blob before the sidecar. If writing the sidecar
+  raises, the filesystem backend removes the blob. Reads check the sidecar
+  ID and owner before opening the blob. They try its recorded MIME extension
+  first, then legacy bare IDs and other known extensions.
 - Every stored artifact is SHA-256 hashed (`sha256` on `ArtifactRef`).
 - The store is created with `mkdir(parents=True, exist_ok=True)` in
   `__init__`; there is no explicit `ping()` method.
@@ -143,6 +147,13 @@ idempotent); a final failure surfaces as `storage_failed`.
 
 ## Persistence failures
 
+**OmniHuman has a separate recovery path.** A completed task can return
+`status="succeeded"` with `persistence="failed"`, a top-level
+`persistence_issue` and `video=null`. Keep its `task_id`. For retryable failures,
+run `omnihuman_get_task` again in the background with `persist_output=true`.
+Only this poller adds the Vision-specific trusted hosts. The temporary
+`source_url` can expire even if a later poll updates the expiry estimate.
+
 When persistence fails after the retries above and a URL or bounded inline
 fallback is available, the tool call still succeeds and the returned
 `ArtifactRef` carries `persistence_error` (`ArtifactPersistenceIssue`):
@@ -189,7 +200,9 @@ and `destination_path` on `seed_media_export_artifact`, write a copy of the
 durable artifact to a local file inside an allowed output root (client MCP
 roots, else `OUTPUT_ROOTS`). Bytes come from the local store file, or from the
 store for object storage; `inline-fallback` references are written from
-`fallback_data`. A `provider-url` reference cannot be written locally and gets
+`fallback_data`. Multiple inline fallbacks in one directory export use
+distinct names such as `output.png` and `output-2.png`.
+A `provider-url` reference cannot be written locally and gets
 an `export_error` asking you to persist it first. A failed local write never
 affects the durable artifact or fails the call. See
 [Security](security.md#local-output-paths) for the path policy.
@@ -250,7 +263,7 @@ principal.")` unless `metadata.principal_id == owner.principal_id` **and**
 ## The resource URI
 
 The `seed-media://artifacts/{id}` URI is constructed inline inside
-`FilesystemArtifactStore._store_bytes` and stored on `ArtifactRef.uri`. The
+`BaseArtifactStore._store_bytes` in `artifacts/_base.py` and stored on `ArtifactRef.uri`. The
 MCP resource handler (`get_artifact`) in `server.py` reads it with
 `auth=component_auth(resolved_settings, "artifacts:read")` and passes the
 resolved principal to `runtime.artifact_store.get(...)`.
@@ -264,8 +277,9 @@ resolved principal to `runtime.artifact_store.get(...)`.
 
 ## Expiry and cleanup
 
-`delete_expired(now)` iterates `*.meta.json` under the base directory and
-deletes the artifact + sidecar when `metadata.ref.expires_at <= now`.
+`delete_expired(now)` scans each UUID shard once in a worker thread. It
+groups blob names by the exact ID before the first dot, including retired
+formats, and deletes the artifact and sidecar when `metadata.ref.expires_at <= now`.
 Failures are logged as `artifact_cleanup_error` and skipped; it logs
 `artifacts_expired_deleted count=N` when something was deleted, and returns
 the deleted count.

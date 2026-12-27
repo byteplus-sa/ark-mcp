@@ -19,12 +19,12 @@ from ark_mcp.config.model_capabilities import (
     ImageCapabilities,
     UnderstandingCapabilities,
     VideoCapabilities,
-    get_capability_registry,
 )
 from ark_mcp.domain.pricing import ModelPricing, PricingStatus
 from ark_mcp.domain.tts import TTS_MAX_CHARACTERS, TTS_MODEL
 from ark_mcp.providers.modelark.pricing import get_price_book, live_pricing_enabled
 from ark_mcp.runtime import get_runtime
+from ark_mcp.tools._catalog import tool_annotations
 from ark_mcp.tools.seed_audio_understand import MAX_AUDIO_INPUTS
 
 ModelKind = Literal["video", "image", "audio", "understanding"]
@@ -212,12 +212,7 @@ class ArkListModelsOutput(BaseModel):
     )
 
 
-TOOL_ANNOTATIONS = {
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": False,
-}
+TOOL_ANNOTATIONS = tool_annotations(read_only=True, idempotent=True, open_world=False)
 
 
 async def ark_list_models(input: ArkListModelsInput, ctx: Context) -> ArkListModelsOutput:
@@ -230,7 +225,7 @@ async def ark_list_models(input: ArkListModelsInput, ctx: Context) -> ArkListMod
     disabled one.
     """
     settings = get_runtime(ctx).settings
-    models = [model for model in describe_models(settings) if input.kind in (None, model.kind)]
+    models = describe_models(settings, kind=input.kind)
     book = get_price_book()
     if live_pricing_enabled(settings) and book.is_fresh():
         return ArkListModelsOutput(
@@ -252,8 +247,24 @@ async def ark_list_models(input: ArkListModelsInput, ctx: Context) -> ArkListMod
     )
 
 
-def describe_models(settings: Settings) -> list[ModelInfo]:
-    """Describe every configured binding whose service is enabled."""
+def describe_models(settings: Settings, *, kind: ModelKind | None = None) -> list[ModelInfo]:
+    """Build descriptions only for the requested, enabled model kinds."""
+    models: list[ModelInfo] = []
+    if kind in (None, "audio"):
+        models.extend(_audio_models(settings))
+    if not settings.has_modelark or kind == "audio":
+        return models
+    image_caps, video_caps, understanding_caps = settings.capabilities.configured_models()
+    if kind in (None, "video"):
+        models.extend(_video_info(caps, settings) for caps in video_caps.values())
+    if kind in (None, "image"):
+        models.extend(_image_info(caps, settings) for caps in image_caps.values())
+    if kind in (None, "understanding"):
+        models.extend(_understanding_info(caps, settings) for caps in understanding_caps.values())
+    return models
+
+
+def _audio_models(settings: Settings) -> list[ModelInfo]:
     models: list[ModelInfo] = []
     if settings.has_seed_audio:
         models.extend(
@@ -306,10 +317,6 @@ def describe_models(settings: Settings) -> list[ModelInfo]:
             ),
         )
     )
-    image_caps, video_caps, understanding_caps = get_capability_registry().configured_models()
-    models += [_video_info(caps, settings) for caps in video_caps.values()]
-    models += [_image_info(caps, settings) for caps in image_caps.values()]
-    models += [_understanding_info(caps, settings) for caps in understanding_caps.values()]
     return models
 
 
@@ -410,7 +417,8 @@ def describe_services(settings: Settings) -> list[ServiceStatus]:
         (
             "omnihuman",
             settings.has_omnihuman,
-            "Set BYTEPLUS_OMNIHUMAN_ENABLED=true and BYTEPLUS_CV_API_KEY.",
+            "Set BYTEPLUS_OMNIHUMAN_ENABLED=true and either BYTEPLUS_CV_API_KEY or both "
+            "BYTEPLUS_CV_ACCESS_KEY and BYTEPLUS_CV_SECRET_KEY.",
         ),
         ("object_storage", settings.has_object_storage, f"Set {storage_vars}."),
         (

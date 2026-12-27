@@ -8,49 +8,53 @@ the declarative server surface.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import subprocess  # nosec B404
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache, wraps
+from inspect import signature
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-import truststore
-
-truststore.inject_into_ssl()
-
-from fastmcp import Context, FastMCP  # noqa: E402
-from fastmcp.resources import ResourceContent, ResourceResult  # noqa: E402
-from fastmcp.utilities.tasks import TaskConfig  # noqa: E402
-from prometheus_client import CONTENT_TYPE_LATEST, generate_latest  # noqa: E402
-from starlette.middleware import Middleware  # noqa: E402
-from starlette.responses import JSONResponse, Response  # noqa: E402
+from fastmcp import Context, FastMCP
+from fastmcp.resources import ResourceContent, ResourceResult
+from fastmcp.utilities.tasks import TaskConfig
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from starlette.middleware import Middleware
+from starlette.responses import JSONResponse, Response
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from fastmcp.server.auth import AuthProvider
+    from pydantic import BaseModel
     from starlette.requests import Request
 
-from ark_mcp.background_jobs import (  # noqa: E402
+    from ark_mcp.providers.base import BaseHttpGateway
+
+from ark_mcp.background_jobs import (
     background_tool_spec,
-    required_background_tool_names,
 )
-from ark_mcp.config.env import (  # noqa: E402
+from ark_mcp.config.env import (
     AuthMode,
     Settings,
     get_settings,
     resolve_env_file,
+    use_settings,
 )
-from ark_mcp.observability.logger import info as log_info  # noqa: E402
-from ark_mcp.observability.logger import set_level  # noqa: E402
-from ark_mcp.observability.logger import warning as log_warning  # noqa: E402
-from ark_mcp.observability.metrics import (  # noqa: E402
+from ark_mcp.observability.logger import info as log_info
+from ark_mcp.observability.logger import set_level
+from ark_mcp.observability.logger import warning as log_warning
+from ark_mcp.observability.metrics import (
     MetricsMiddleware,
     instrument_tool_execution,
 )
-from ark_mcp.runtime import (  # noqa: E402
+from ark_mcp.providers.modelark.pricing import PriceBook, use_price_book
+from ark_mcp.runtime import (
     RuntimeFactory,
     RuntimeState,
     build_lifespan,
@@ -58,22 +62,21 @@ from ark_mcp.runtime import (  # noqa: E402
     get_principal,
     get_runtime,
 )
-from ark_mcp.security.http_auth import (  # noqa: E402
+from ark_mcp.security.http_auth import (
     build_auth_provider,
     component_auth,
 )
-from ark_mcp.security.http_middleware import (  # noqa: E402
+from ark_mcp.security.http_middleware import (
     RateLimitMiddleware,
     RequestBodyLimitMiddleware,
 )
-from ark_mcp.security.tasks import TenantTasksExtension, guard_task_execution  # noqa: E402
-from ark_mcp.tools._catalog import (  # noqa: E402
+from ark_mcp.security.tasks import TenantTasksExtension, guard_task_execution
+from ark_mcp.tools._catalog import (
     CATALOG,
     CatalogEntry,
-    ToolDefinition,
     resolve_tool_definition,
 )
-from ark_mcp.tools._moderation_validation import ModerationInputPrivacyMiddleware  # noqa: E402
+from ark_mcp.tools._moderation_validation import ModerationInputPrivacyMiddleware
 
 SERVER_INSTRUCTIONS = (
     "BytePlus multimodal generation server: Seedance video, Seedream images, Seed Audio, "
@@ -87,7 +90,6 @@ SERVER_INSTRUCTIONS = (
     "Generated media is persisted as seed-media:// resources; reference private assets as "
     "asset://<asset_id> in Seedance."
 )
-_REQUIRED_BACKGROUND_TASK_NAMES = required_background_tool_names()
 _BACKGROUND_TASK_POLL_INTERVAL = timedelta(seconds=2)
 
 
@@ -99,43 +101,78 @@ def _task_config(tool_name: str) -> TaskConfig | None:
 
 
 def _task_handler[**P, R](
-    name: str, handler: Callable[P, Awaitable[R]]
+    entry: CatalogEntry, handler: Callable[P, Awaitable[R]], settings: Settings, prices: PriceBook
 ) -> Callable[P, Awaitable[R]]:
-    if name in _REQUIRED_BACKGROUND_TASK_NAMES:
+    if entry.background == "required":
         handler = guard_task_execution(handler)
-    if _task_config(name) is not None:
-        handler = instrument_tool_execution(handler, tool_name=name)
-    return handler
+    if entry.background:
+        handler = instrument_tool_execution(handler, tool_name=entry.name)
+
+    @wraps(handler)
+    async def bound(*args: P.args, **kwargs: P.kwargs) -> R:
+        with use_settings(settings), use_price_book(prices):
+            return await handler(*args, **kwargs)
+
+    bound.__dict__["__signature__"] = signature(handler, eval_str=True)
+    return bound
 
 
-def register_tools(server: FastMCP, settings: Settings) -> None:
+@lru_cache(maxsize=len(CATALOG))
+def _output_schema(model: type[BaseModel]) -> dict[str, Any]:
+    """Cache static schemas only. Each server gets its own mutable copy."""
+    return model.model_json_schema()
+
+
+def register_tools(server: FastMCP, settings: Settings, *, prices: PriceBook | None = None) -> None:
     """Register every catalog tool whose settings gate passes."""
+    prices = prices or PriceBook()
     skipped: list[str] = []
-    for entry, definition in _gated_tool_definitions(settings, skipped):
+    for entry in CATALOG:
+        if not entry.gate(settings):
+            skipped.append(entry.name)
+            continue
+        definition = resolve_tool_definition(entry)
         scopes = (entry.scope,) if entry.scope else ()
         server.tool(
             name=entry.name,
             annotations={**definition.annotations},
-            output_schema=definition.output_model.model_json_schema(),
+            output_schema=deepcopy(_output_schema(definition.output_model)),
             task=_task_config(entry.name),
             auth=component_auth(settings, *scopes),
-        )(_task_handler(entry.name, definition.handler))
+        )(_task_handler(entry, definition.handler, settings, prices))
     if skipped:
         log_info(
             "tools_skipped", tools=skipped, reason="provider not configured or feature disabled"
         )
 
 
-def _gated_tool_definitions(
-    settings: Settings, skipped: list[str]
-) -> list[tuple[CatalogEntry, ToolDefinition]]:
-    definitions: list[tuple[CatalogEntry, ToolDefinition]] = []
-    for entry in CATALOG:
-        if entry.gate(settings):
-            definitions.append((entry, resolve_tool_definition(entry)))
-        else:
-            skipped.append(entry.name)
-    return definitions
+async def _probe_providers(settings: Settings) -> dict[str, str]:
+    from ark_mcp.providers.modelark.client import ModelArkGateway
+    from ark_mcp.providers.seed_speech.asr_http import SeedSpeechAsrHttpGateway
+    from ark_mcp.providers.seed_speech.client import SeedSpeechGateway
+    from ark_mcp.providers.vision_cv.client import VisionCvGateway
+
+    async def probe(name: str, gateway: BaseHttpGateway) -> tuple[str, str]:
+        try:
+            ok = await gateway.health_check(
+                timeout_seconds=settings.readiness_provider_timeout_seconds
+            )
+            return name, "reachable" if ok else "unreachable"
+        finally:
+            await gateway.close()
+
+    with use_settings(settings):
+        enabled = (
+            ("modelark", ModelArkGateway, settings.has_modelark),
+            ("seed_audio", SeedSpeechGateway, settings.has_seed_audio),
+            ("stt", SeedSpeechAsrHttpGateway, settings.has_stt),
+            ("vision_cv", VisionCvGateway, settings.has_omnihuman),
+        )
+        return dict(
+            await asyncio.gather(
+                *(probe(name, factory()) for name, factory, active in enabled if active)
+            )
+        )
 
 
 class HardenedFastMCP(FastMCP):
@@ -226,7 +263,7 @@ def create_server(
         instructions=SERVER_INSTRUCTIONS,
         auth=auth_provider or build_auth_provider(resolved_settings),
         lifespan=build_lifespan(resolved_settings, runtime_factory, runtime_state),
-        middleware=[MetricsMiddleware()],
+        middleware=[MetricsMiddleware(tool_names=frozenset(entry.name for entry in CATALOG))],
         app_settings=resolved_settings,
     )
     if resolved_settings.has_modelark_moderation:
@@ -309,81 +346,7 @@ def create_server(
         if not resolved_settings.readiness_check_providers:
             return JSONResponse({"status": "ready"})
 
-        providers: dict[str, str] = {}
-        timeout = resolved_settings.readiness_provider_timeout_seconds
-
-        if resolved_settings.has_modelark:
-            from ark_mcp.providers.modelark.client import ModelArkGateway
-
-            modelark_gw = ModelArkGateway(
-                api_key=resolved_settings.modelark_api_key,
-                base_url=resolved_settings.modelark_base_url,
-                timeout=resolved_settings.request_timeout_ms / 1000,
-                connect_timeout=resolved_settings.connect_timeout_ms / 1000,
-            )
-            try:
-                providers["modelark"] = (
-                    "reachable"
-                    if await modelark_gw.health_check(timeout_seconds=timeout)
-                    else "unreachable"
-                )
-            finally:
-                await modelark_gw.close()
-
-        if resolved_settings.has_seed_audio:
-            from ark_mcp.providers.seed_speech.client import SeedSpeechGateway
-
-            audio_gw = SeedSpeechGateway(
-                api_key=resolved_settings.seed_speech_api_key,
-                base_url=resolved_settings.seed_audio_base_url,
-                timeout=resolved_settings.request_timeout_ms / 1000,
-                connect_timeout=resolved_settings.connect_timeout_ms / 1000,
-            )
-            try:
-                providers["seed_audio"] = (
-                    "reachable"
-                    if await audio_gw.health_check(timeout_seconds=timeout)
-                    else "unreachable"
-                )
-            finally:
-                await audio_gw.close()
-
-        if resolved_settings.has_stt:
-            from ark_mcp.providers.seed_speech.asr_http import SeedSpeechAsrHttpGateway
-
-            stt_gw = SeedSpeechAsrHttpGateway(
-                api_key=resolved_settings.seed_speech_api_key,
-                base_url=resolved_settings.seed_speech_asr_base_url,
-                timeout=resolved_settings.request_timeout_ms / 1000,
-                connect_timeout=resolved_settings.connect_timeout_ms / 1000,
-            )
-            try:
-                providers["stt"] = (
-                    "reachable"
-                    if await stt_gw.health_check(timeout_seconds=timeout)
-                    else "unreachable"
-                )
-            finally:
-                await stt_gw.close()
-
-        if resolved_settings.has_omnihuman:
-            from ark_mcp.providers.vision_cv.client import VisionCvGateway
-
-            cv_gw = VisionCvGateway(
-                api_key=resolved_settings.cv_api_key,
-                base_url=resolved_settings.cv_base_url,
-                timeout=resolved_settings.request_timeout_ms / 1000,
-                connect_timeout=resolved_settings.connect_timeout_ms / 1000,
-            )
-            try:
-                providers["vision_cv"] = (
-                    "reachable"
-                    if await cv_gw.health_check(timeout_seconds=timeout)
-                    else "unreachable"
-                )
-            finally:
-                await cv_gw.close()
-
+        providers = await _probe_providers(resolved_settings)
         all_reachable = all(v == "reachable" for v in providers.values())
         if all_reachable:
             return JSONResponse({"status": "ready", "providers": providers})
@@ -396,7 +359,7 @@ def create_server(
     async def metrics(_request: Request) -> Response:
         return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
-    register_tools(server, resolved_settings)
+    register_tools(server, resolved_settings, prices=runtime_state.price_book)
     if not any(
         (
             resolved_settings.has_modelark,

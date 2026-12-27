@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from typing import Any, cast
+from typing import Any
 
 import tos
 from tos.enum import HttpMethodType
@@ -23,6 +23,7 @@ from tos.exceptions import TosClientError, TosServerError
 from ark_mcp.config.env import get_settings
 from ark_mcp.domain.errors import NormalizedProviderError, ProviderError, ProviderName
 from ark_mcp.observability.logger import info as log_info
+from ark_mcp.security.url_policy import validate_url_syntax
 
 PROVIDER: ProviderName = "tos"
 
@@ -94,17 +95,32 @@ class TosGateway:
         """Generate a presigned HTTPS GET URL for an object."""
         ttl = expires or self._presign_ttl
 
-        def _presign() -> str:
-            return str(
-                self._client.pre_signed_url(
-                    HttpMethodType.Http_Method_Get,
-                    bucket=self._bucket,
-                    key=key,
-                    expires=ttl,
-                )
+        def _presign() -> Any:
+            return self._client.pre_signed_url(
+                HttpMethodType.Http_Method_Get,
+                bucket=self._bucket,
+                key=key,
+                expires=ttl,
             )
 
-        return cast("str", await self._dispatch(_presign, operation="presign"))
+        result = await self._dispatch(_presign, operation="presign")
+        # TosClientV2 returns PreSignedURLOutput. Older adapters return the URL directly.
+        url = result if isinstance(result, str) else getattr(result, "signed_url", None)
+        try:
+            if not isinstance(url, str):
+                raise ValueError
+            validate_url_syntax(url)
+        except ValueError:
+            raise ProviderError(
+                NormalizedProviderError(
+                    provider=PROVIDER,
+                    operation="presign",
+                    code="INVALID_PRESIGNED_URL",
+                    message="TOS did not return a valid HTTPS download URL.",
+                    retryable=False,
+                )
+            ) from None
+        return url
 
     async def close(self) -> None:
         client = self._client

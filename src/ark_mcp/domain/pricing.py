@@ -7,12 +7,28 @@ Prices are the account's final unit prices as returned by the catalog action
 
 from __future__ import annotations
 
-from typing import Literal
+import math
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
 
 _PER_THOUSAND_TOKENS_UNITS = frozenset({"k tokens", "千tokens"})
 _PER_PIECE_UNITS = frozenset({"piece"})
+
+
+def _reject_flag(value: object) -> object:
+    # A flag must never become a zero price or a one-dollar budget.
+    if isinstance(value, bool):
+        raise ValueError("Expected a numeric USD amount.")
+    return value
+
+
+UsdAmount = Annotated[float, Field(ge=0, allow_inf_nan=False), BeforeValidator(_reject_flag)]
+
+
+def valid_usd_amount(value: float) -> bool:
+    """Check numeric inputs that reach the runtime without Pydantic coercion."""
+    return not isinstance(value, bool) and math.isfinite(value) and value >= 0
 
 
 class ChargeItem(BaseModel):
@@ -22,18 +38,8 @@ class ChargeItem(BaseModel):
         ...,
         description="Catalog rate type, e.g. InferencePrompt, InferenceCompletion, or ToICompletion.",
     )
-    price: float = Field(
-        ...,
-        ge=0,
-        allow_inf_nan=False,
-        description="Discounted account price per unit.",
-    )
-    list_price: float = Field(
-        ...,
-        ge=0,
-        allow_inf_nan=False,
-        description="Published price per unit before discounts.",
-    )
+    price: UsdAmount = Field(description="Discounted account price per unit.")
+    list_price: UsdAmount = Field(description="Published price per unit before discounts.")
     unit: str = Field(
         ...,
         description="Catalog billing unit: K tokens (1,000 tokens), Piece, or another unit.",

@@ -22,28 +22,35 @@ from pydantic import BaseModel, Field
 from ark_mcp.config.env import get_settings
 from ark_mcp.domain.errors import ProviderError
 from ark_mcp.observability.logger import info as log_info
-from ark_mcp.providers.object_storage import make_object_storage_gateway
+from ark_mcp.observability.logger import warning as log_warning
+from ark_mcp.providers.object_storage import make_object_storage_gateway, require_object_storage
 from ark_mcp.providers.retry import call_with_retry
-from ark_mcp.runtime import billed_provider_slot, get_principal, get_runtime
+from ark_mcp.runtime import (
+    SQLiteObjectKeyOwnershipStore,
+    billed_provider_slot,
+    get_principal,
+    get_runtime,
+)
+from ark_mcp.tools._catalog import tool_annotations
 from ark_mcp.tools._task_execution import context_log
 
-_OBJECT_KEY_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9\-_/]*$")
+_OBJECT_KEY_PATTERN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9\-_/]*")
 
 
-def validate_object_key(v: str) -> str:
+def validate_object_key(v: str, *, field: str = "object_key") -> str:
     """Validate an object key for presign/upload reuse.
 
     Keys must contain only alphanumeric characters, ``-``, ``_``, and ``/``;
-    must not start with ``/`` or ``-``; and must not contain empty path
+    must start with an alphanumeric character and must not contain empty path
     segments (``//`` or a trailing ``/``).
     """
-    if not v or not _OBJECT_KEY_PATTERN.match(v):
+    if not _OBJECT_KEY_PATTERN.fullmatch(v):
         raise ValueError(
-            "object_key must contain only alphanumeric characters, '-', '_', and '/', "
-            "and must not start with '/' or '-'."
+            f"{field} must contain only alphanumeric characters, '-', '_', and '/', "
+            "and must start with an alphanumeric character."
         )
     if "//" in v or v.endswith("/"):
-        raise ValueError("object_key must not contain empty path segments.")
+        raise ValueError(f"{field} must not contain empty path segments.")
     return v
 
 
@@ -100,12 +107,7 @@ async def media_presign(input: MediaPresignInput, ctx: Context) -> MediaPresignO
     await ctx.report_progress(progress=10, total=100)
 
     settings = get_settings()
-    if not settings.has_object_storage:
-        raise ValueError(
-            "Object storage is not configured. Set TOS_* or S3_* credentials and "
-            "OBJECT_STORAGE_BACKEND (tos|s3)."
-        )
-
+    require_object_storage(settings)
     await ctx.report_progress(progress=30, total=100)
 
     gateway = make_object_storage_gateway(settings)
@@ -121,16 +123,38 @@ async def media_presign(input: MediaPresignInput, ctx: Context) -> MediaPresignO
         ):
             principal = get_principal(ctx)
 
-            async def _presign(key: str, expires: int | None) -> str:
-                if expires is not None:
-                    return await gateway.presign_get(key=key, expires=expires)
+            store = get_runtime(ctx).object_key_ownership_store
+            invalid = {}
+            keys = set(input.object_keys)
+            for key in keys:
+                try:
+                    validate_object_key(key)
+                except ValueError as exc:
+                    invalid[key] = str(exc)
+
+            # Retain the single-key protocol for custom stores. A batch failure
+            # falls back to per-key checks so unrelated items can still succeed.
+            allowed = None
+            if isinstance(store, SQLiteObjectKeyOwnershipStore) and len(keys) > 1:
+                try:
+                    allowed = await store.owned_keys(keys - invalid.keys(), principal)
+                except Exception as exc:
+                    log_warning("presign_batch_check_failed", error_type=type(exc).__name__)
+
+            async def _presign(key: str) -> str:
+                if input.expires_in_seconds is not None:
+                    return await gateway.presign_get(key=key, expires=input.expires_in_seconds)
                 return await gateway.presign_get(key=key)
 
             for key in input.object_keys:
                 try:
-                    validate_object_key(key)
-                    await get_runtime(ctx).object_key_ownership_store.require_owner(key, principal)
-                    url = await call_with_retry(partial(_presign, key, input.expires_in_seconds))
+                    if key in invalid:
+                        raise ValueError(invalid[key])
+                    if allowed is None:
+                        await store.require_owner(key, principal)
+                    elif key not in allowed:
+                        raise PermissionError("Object key is not owned by the current principal.")
+                    url = await call_with_retry(partial(_presign, key))
                     expires_at = (datetime.now(UTC) + timedelta(seconds=ttl)).isoformat()
                     items.append(MediaPresignItem(object_key=key, url=url, expires_at=expires_at))
                 except ValueError as exc:
@@ -149,7 +173,10 @@ async def media_presign(input: MediaPresignInput, ctx: Context) -> MediaPresignO
                         )
                     )
                 except Exception as exc:
-                    items.append(MediaPresignItem(object_key=key, code="INTERNAL", error=str(exc)))
+                    log_warning("presign_failed", error_type=type(exc).__name__)
+                    items.append(
+                        MediaPresignItem(object_key=key, code="INTERNAL", error="Presign failed.")
+                    )
     finally:
         await gateway.close()
 
@@ -162,9 +189,4 @@ async def media_presign(input: MediaPresignInput, ctx: Context) -> MediaPresignO
     return MediaPresignOutput(items=items, succeeded=succeeded, failed=failed)
 
 
-TOOL_ANNOTATIONS = {
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": False,
-}
+TOOL_ANNOTATIONS = tool_annotations(read_only=True, idempotent=True, open_world=False)

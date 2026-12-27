@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any, cast
 
-import httpx
+from pydantic import TypeAdapter
 
 from ark_mcp.domain.models import (
     SeedreamGenerationMetadata,
@@ -23,8 +23,11 @@ from ark_mcp.providers.modelark.client import ModelArkGateway
 from ark_mcp.providers.modelark.schemas import (
     SeedreamProviderRequest,
     SeedreamProviderResponse,
+    data_uri_prefix,
+    parse_provider_time,
 )
-from ark_mcp.providers.modelark.seedance import _parse_success_body
+
+_INTEGER = TypeAdapter(int)
 
 
 def _image_value(item: dict[str, Any]) -> str | None:
@@ -32,8 +35,7 @@ def _image_value(item: dict[str, Any]) -> str | None:
     if item.get("url"):
         return cast("str", item["url"])
     if item.get("data"):
-        mime = item.get("mime_type", "image/png")
-        return f"data:{mime};base64,{item['data']}"
+        return data_uri_prefix(item) + str(item["data"])
     return None
 
 
@@ -53,24 +55,14 @@ class SeedreamService:
         Raises ``NormalizedProviderError`` on non-2xx responses or timeouts.
         """
         log_debug("seedream_generate", model=request.model, stream=request.stream)
-        try:
-            response = await self._gateway.post(
-                "/images/generations", request.model_dump(exclude_none=True)
-            )
-        except httpx.TimeoutException:
-            raise ModelArkGateway.normalize_timeout("generate_image") from None
-        except httpx.ConnectError as exc:
-            raise ModelArkGateway.normalize_connection_error("generate_image", exc) from exc
-        except httpx.TransportError as exc:
-            raise ModelArkGateway.normalize_transport_error("generate_image", exc) from exc
-
+        response, parsed = await self._gateway.post_model(
+            "/images/generations",
+            request,
+            SeedreamProviderResponse,
+            operation="generate_image",
+            side_effect=True,
+        )
         request_id = ModelArkGateway.extract_request_id(response)
-
-        if response.status_code >= 400:
-            raise ModelArkGateway.normalize_error(response, "generate_image")
-
-        body = _parse_success_body(response, "generate_image")
-        parsed = SeedreamProviderResponse.model_validate(body)
         log_debug(
             "seedream_generate_complete",
             model=request.model,
@@ -141,16 +133,20 @@ class SeedreamService:
     def extract_usage(
         response: SeedreamProviderResponse,
     ) -> SeedreamUsage:
-        """Extract usage info from the provider response."""
+        """Keep usable counts for display and leave raw values intact for billing."""
         usage = response.usage or {}
-        return SeedreamUsage(
-            prompt_tokens=usage.get("prompt_tokens"),
-            completion_tokens=usage.get("completion_tokens"),
-            total_tokens=usage.get("total_tokens"),
-            input_images=usage.get("input_images"),
-            generated_images=usage.get("generated_images"),
-            output_tokens=usage.get("output_tokens"),
-        )
+        counts = {}
+        for name in SeedreamUsage.model_fields:
+            value = usage.get(name)
+            if value is None or isinstance(value, bool):
+                continue
+            try:
+                count = _INTEGER.validate_python(value)
+            except ValueError:
+                continue
+            if 0 <= count <= 2**53:
+                counts[name] = count
+        return SeedreamUsage.model_validate(counts)
 
     @staticmethod
     def extract_generation_metadata(
@@ -202,9 +198,7 @@ class SeedreamService:
     @staticmethod
     def get_created_at(response: SeedreamProviderResponse) -> str:
         """Format the ``created`` timestamp as ISO-8601."""
-        if response.created is not None:
-            return datetime.fromtimestamp(response.created, tz=UTC).isoformat()
-        return datetime.now(UTC).isoformat()
+        return (parse_provider_time(response.created) or datetime.now(UTC)).isoformat()
 
     async def close(self) -> None:
         await self._gateway.close()

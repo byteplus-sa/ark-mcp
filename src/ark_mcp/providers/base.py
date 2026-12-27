@@ -8,16 +8,112 @@ request-ID extraction, and HTTP error normalization.
 
 from __future__ import annotations
 
+import math
+import re
 from abc import ABC, abstractmethod
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from time import perf_counter
 from typing import Any, ClassVar
 
 import httpx
 from fastmcp.telemetry import get_tracer, record_span_error
 
+from ark_mcp.config.env import Settings, get_settings
 from ark_mcp.domain.errors import NormalizedProviderError, ProviderError, ProviderName
 from ark_mcp.observability.logger import info as log_info
 from ark_mcp.observability.metrics import PROVIDER_DURATION, PROVIDER_REQUESTS
+
+# A JSON fragment inside an error message may retain its escaped slashes.
+_MEDIA_URI = re.compile(
+    r"(?:(?:https?|tos|s3|asset):(?:\\?/){2}|data:[^,\s]{0,256};base64,)\S*", re.I
+)
+
+
+def redact_media_uris(message: str) -> str:
+    """Retain the reason for failure without echoed media or temporary access links."""
+    return _MEDIA_URI.sub("[REDACTED_URL]", message)
+
+
+def parse_retry_after(value: str | None, *, now: datetime | None = None) -> float | None:
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                return None
+            seconds = max(0.0, (retry_at - (now or datetime.now(UTC))).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+
+def echoes_request_credentials(response: httpx.Response, value: str) -> bool:
+    """Check diagnostic fields and unmodified output links against the outgoing headers."""
+    try:
+        headers = response.request.headers
+    except RuntimeError:  # A detached response has no associated request.
+        return False
+    auth = headers.get("Authorization", "")
+    credentials: tuple[str | None, ...]
+    if auth.startswith("HMAC-SHA256 "):
+        credentials = (
+            auth.partition("Credential=")[2].partition("/")[0],
+            auth.partition("Signature=")[2],
+            headers.get("X-Security-Token"),
+        )
+    else:
+        credentials = (headers.get("X-Api-Key"), auth.removeprefix("Bearer "))
+    return any(key and key in value for key in credentials)
+
+
+def safe_response_field(
+    response: httpx.Response, value: object, *, message: bool = False
+) -> str | None:
+    """Avoid exposing media references or request credentials in provider diagnostics."""
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or echoes_request_credentials(response, value)
+    ):
+        return None
+    if not message and _MEDIA_URI.search(value):
+        return None
+    return redact_media_uris(value) if message else value
+
+
+def parse_error_fields(
+    response: httpx.Response, *, nested: bool = False
+) -> tuple[str | None, str | None]:
+    """Read only the code and message, never a repr of a partial provider result."""
+    try:
+        body = response.json()
+    except (ValueError, RecursionError):
+        # Some upstream gateways return a short plain-text HTTP failure. Never
+        # echo a success body, structured data, URLs or authentication headers.
+        raw = response.content
+        if (
+            response.is_error
+            and len(raw) <= 128
+            and response.headers.get("content-type", "").partition(";")[0] in ("", "text/plain")
+            and re.fullmatch(rb"[A-Za-z]+(?: [A-Za-z]+)*[.!?]?", raw)
+            and not re.search(rb"\b(?:bearer|authorization|password|token|secret)\b", raw, re.I)
+        ):
+            return None, safe_response_field(response, raw.decode("ascii"))
+        return None, None
+
+    if nested and isinstance(body, dict):
+        body = body.get("error", body)
+    if not isinstance(body, dict):
+        return None, None
+    raw_code = body.get("code")
+    code = safe_response_field(response, str(raw_code) if type(raw_code) is int else raw_code)
+    if response.is_success and not code:
+        return None, None
+    return code, safe_response_field(response, body.get("message"), message=True)
 
 
 class BaseHttpGateway(ABC):
@@ -77,12 +173,18 @@ class BaseHttpGateway(ABC):
             try:
                 response = await client.request(method, url, headers=headers, **kwargs)
             except Exception as exc:
-                record_span_error(span, exc)
                 PROVIDER_REQUESTS.labels(
                     provider=self.PROVIDER,
                     operation=operation,
                     status="exception",
                 ).inc()
+                # HTTPX decoding happens after dispatch, but DecodingError is
+                # outside TransportError. Apply each adapter's read-failure policy.
+                if isinstance(exc, httpx.DecodingError):
+                    failure = httpx.ReadError("Invalid provider response encoding.")
+                    record_span_error(span, failure)
+                    raise failure from None
+                record_span_error(span, exc)
                 raise
             else:
                 span.set_attribute("http.response.status_code", response.status_code)
@@ -152,28 +254,89 @@ class BaseHttpGateway(ABC):
 
     @classmethod
     def normalize_connection_error(cls, operation: str, exc: Exception) -> ProviderError:
+        # Keep actionable network reasons without echoing addresses or signed URLs.
+        detail = str(exc).casefold()
+        reason = next(
+            (
+                label
+                for label in (
+                    "connection refused",
+                    "network is unreachable",
+                    "certificate verify failed",
+                )
+                if label in detail
+            ),
+            type(exc).__name__,
+        )
         return ProviderError(
             NormalizedProviderError(
                 provider=cls.PROVIDER,
                 operation=operation,
                 http_status=None,
                 code="CONNECTION_ERROR",
-                message=f"Failed to connect to {cls.PROVIDER}: {exc}",
+                message=f"Failed to connect to {cls.PROVIDER}: {reason}",
                 request_id=None,
                 retryable=True,
             )
         )
 
     @classmethod
-    def normalize_transport_error(cls, operation: str, exc: Exception) -> ProviderError:
+    def normalize_transport_error(
+        cls, operation: str, exc: Exception, *, side_effect: bool | None = None
+    ) -> ProviderError:
         return ProviderError(
             NormalizedProviderError(
                 provider=cls.PROVIDER,
                 operation=operation,
                 http_status=None,
                 code="TRANSPORT_ERROR",
-                message=f"Transport error during '{operation}': {exc}",
+                message=f"Transport error during '{operation}': {type(exc).__name__}",
+                ambiguous_completion=side_effect,
                 request_id=None,
                 retryable=True,
             )
         )
+
+    @classmethod
+    def ambiguous_transport_error(cls, operation: str, exc: Exception) -> ProviderError:
+        """Normalize a post-dispatch transport failure of a mutation."""
+        return ProviderError(
+            NormalizedProviderError(
+                provider=cls.PROVIDER,
+                operation=operation,
+                http_status=None,
+                code="TRANSPORT_ERROR",
+                message=(
+                    f"Transport error during '{operation}': {type(exc).__name__}. "
+                    "The operation may have succeeded; do not retry blindly."
+                ),
+                request_id=None,
+                retryable=False,
+                ambiguous_completion=True,
+            )
+        )
+
+
+class ApiKeyGateway(BaseHttpGateway):
+    """Shared constructor for the four data-plane gateways."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        timeout: float | None = None,
+        connect_timeout: float | None = None,
+    ) -> None:
+        settings = get_settings()
+        key, url = self._defaults(settings)
+        self._api_key = api_key or key
+        self._base_url = (base_url or url).rstrip("/")
+        self._timeout = timeout or settings.request_timeout_ms / 1000
+        self._connect_timeout = connect_timeout or settings.connect_timeout_ms / 1000
+        self._client = None
+
+    @staticmethod
+    @abstractmethod
+    def _defaults(settings: Settings) -> tuple[str, str]:
+        """Select the credential and endpoint for this service."""

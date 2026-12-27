@@ -25,34 +25,37 @@ class RequestBodyLimitMiddleware:
     def __init__(self, app: ASGIApp, *, max_bytes: int) -> None:
         self.app = app
         self.max_bytes = max_bytes
+        digits = str(max_bytes).encode("ascii")
+        self._max_digits = (len(digits), digits)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
-        headers = dict(scope.get("headers", []))
-        content_length = headers.get(b"content-length")
-        if content_length is not None:
-            try:
-                if int(content_length) > self.max_bytes:
-                    log_warning(
-                        "request_body_too_large",
-                        content_length=int(content_length),
-                        max_bytes=self.max_bytes,
-                        path=scope.get("path", ""),
+        declared = None
+        for name, value in scope.get("headers", []):
+            if name.lower() != b"content-length":
+                continue
+            for field in value.split(b","):
+                digits = field.strip(b" \t")
+                length = digits.lstrip(b"0") or b"0"
+                if not digits.isdigit() or (declared is not None and declared != length):
+                    log_warning("request_body_invalid_content_length", path=scope.get("path", ""))
+                    await PlainTextResponse("Invalid Content-Length", status_code=400)(
+                        scope, receive, send
                     )
-                    await self._reject(scope, receive, send)
                     return
-            except ValueError:
-                log_warning(
-                    "request_body_invalid_content_length",
-                    path=scope.get("path", ""),
-                )
-                await PlainTextResponse("Invalid Content-Length", status_code=400)(
-                    scope, receive, send
-                )
-                return
+                declared = length
+
+        # RFC 9110 section 8.6 permits arbitrarily long decimal numerals.
+        # Compare normalized digits without converting unbounded input to int.
+        if declared is not None and (len(declared), declared) > self._max_digits:
+            log_warning(
+                "request_body_too_large", max_bytes=self.max_bytes, path=scope.get("path", "")
+            )
+            await self._reject(scope, receive, send)
+            return
 
         received = 0
         response_started = False
@@ -109,6 +112,7 @@ class RateLimitMiddleware:
         self.capacity = burst if burst and burst > 0 else rpm
         self._rate = rpm / 60.0
         self._buckets: dict[str, tuple[float, float]] = {}
+        self._next_sweep = 0.0
         self._lock = asyncio.Lock()
         self.trust_proxy_headers = trust_proxy_headers
 
@@ -157,28 +161,27 @@ class RateLimitMiddleware:
 
     async def _consume(self, ip: str) -> float:
         """Try to consume one token. Return 0 on success, or seconds to wait."""
-        now = time.monotonic()
         async with self._lock:
-            if len(self._buckets) > self._MAX_BUCKETS:
-                self._evict_expired()
+            now = time.monotonic()
+            # Retaining a full bucket is equivalent to recreating it. Under
+            # pressure, scan at most once per token interval, never per request.
+            if len(self._buckets) > self._MAX_BUCKETS and now >= self._next_sweep:
+                self._evict_expired(now)
+                self._next_sweep = now + 1.0 / self._rate
             tokens, last_refill = self._buckets.get(ip, (self.capacity, now))
-            elapsed = now - last_refill
-            tokens = min(self.capacity, tokens + elapsed * self._rate)
-            self._buckets[ip] = (tokens, now)
+            tokens = min(self.capacity, tokens + (now - last_refill) * self._rate)
             if tokens >= 1.0:
-                tokens -= 1.0
-                self._buckets[ip] = (tokens, now)
+                self._buckets[ip] = (tokens - 1.0, now)
                 return 0.0
-            deficit = 1.0 - tokens
-            return deficit / self._rate if self._rate > 0 else 0.0
+            self._buckets[ip] = (tokens, now)
+            return (1.0 - tokens) / self._rate
 
-    def _evict_expired(self) -> None:
+    def _evict_expired(self, now: float) -> None:
         """Remove buckets whose tokens have fully refilled (no active throttle)."""
-        now = time.monotonic()
         expired = [
             ip
             for ip, (tokens, last_refill) in self._buckets.items()
-            if tokens >= self.capacity or (now - last_refill) * self._rate >= self.capacity - tokens
+            if tokens + (now - last_refill) * self._rate >= self.capacity
         ]
         for ip in expired:
             del self._buckets[ip]

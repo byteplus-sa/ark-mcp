@@ -13,6 +13,7 @@ import httpx
 from ark_mcp.domain.errors import NormalizedProviderError, ProviderError
 from ark_mcp.domain.models import Subtitle, SubtitleUtterance, SubtitleWord
 from ark_mcp.observability.logger import debug as log_debug
+from ark_mcp.providers.base import echoes_request_credentials, safe_response_field
 from ark_mcp.providers.seed_speech.client import SeedSpeechGateway
 from ark_mcp.providers.seed_speech.schemas import (
     SeedAudioProviderRequest,
@@ -50,28 +51,48 @@ class SeedAudioService:
         except httpx.ConnectError as exc:
             raise SeedSpeechGateway.normalize_connection_error("generate_audio", exc) from exc
         except httpx.TransportError as exc:
-            raise SeedSpeechGateway.normalize_transport_error("generate_audio", exc) from exc
+            raise SeedSpeechGateway.normalize_transport_error(
+                "generate_audio", exc, side_effect=True
+            ) from exc
 
         log_id = SeedSpeechGateway.extract_log_id(response)
 
         if response.status_code >= 400:
             raise SeedSpeechGateway.normalize_error(response, "generate_audio")
 
-        body = response.json()
-        parsed = SeedAudioProviderResponse.model_validate(body)
-        if parsed.code not in (0, None, ""):
+        try:
+            parsed = SeedAudioProviderResponse.model_validate(response.json())
+        except (ValueError, RecursionError):
             raise ProviderError(
                 NormalizedProviderError(
                     provider="seed-speech",
                     operation="generate_audio",
                     http_status=response.status_code,
-                    code=str(parsed.code),
-                    message=parsed.message or f"Seed Audio failed with code {parsed.code}",
+                    code="INVALID_RESPONSE",
+                    message="Seed Audio returned an invalid response.",
+                    request_id=log_id,
+                    retryable=False,
+                    ambiguous_completion=True,
+                )
+            ) from None
+        parsed.message = safe_response_field(response, parsed.message, message=True) or ""
+        if parsed.code:
+            code = safe_response_field(response, str(parsed.code))
+            raise ProviderError(
+                NormalizedProviderError(
+                    provider="seed-speech",
+                    operation="generate_audio",
+                    http_status=response.status_code,
+                    code=code,
+                    message=parsed.message
+                    or (f"Seed Audio failed with code {code}" if code else "Seed Audio failed."),
                     request_id=log_id,
                     retryable=False,
                     ambiguous_completion=False,
                 )
             )
+        if parsed.url and echoes_request_credentials(response, parsed.url):
+            parsed.url = None
         log_debug(
             "seed_audio_generate_complete",
             status_code=response.status_code,

@@ -14,11 +14,14 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from ark_mcp.artifacts.store import ArtifactPersistenceError
 from ark_mcp.config.env import Settings
+from ark_mcp.domain.errors import ProviderError
 from ark_mcp.domain.models import VariationError, VariationResult, VariationSummary
 from ark_mcp.observability.logger import info as log_info
 from ark_mcp.observability.logger import warning as log_warning
 from ark_mcp.tools._cost import DEFAULT_MAX_CONCURRENT
+from ark_mcp.tools._persistence import persistence_variation_error
 
 
 def generate_seeds(base_seed: int | None, count: int) -> list[int | None]:
@@ -34,7 +37,7 @@ def generate_seeds(base_seed: int | None, count: int) -> list[int | None]:
     if base_seed is None:
         return [None] * count
     if base_seed == -1:
-        return [secrets.randbelow(2147483648) for _ in range(count)]
+        return list(secrets.SystemRandom().sample(range(2147483648), count))
     return [(base_seed + i) % 2147483648 for i in range(count)]
 
 
@@ -48,7 +51,9 @@ def resolve_prompts(
     If ``variation_prompts`` is provided, it must have ``count`` entries.
     Otherwise, ``base_prompt`` is used for all variations.
     """
-    if variation_prompts:
+    if variation_prompts is not None:
+        if len(variation_prompts) != count:
+            raise ValueError(f"Expected {count} variation prompts.")
         return list(variation_prompts)
     if base_prompt is None:
         raise ValueError("Either base_prompt or variation_prompts must be provided.")
@@ -136,9 +141,12 @@ def _deadline_error(idx: int, progress: VariationProgress) -> VariationResult:
     return VariationResult(index=idx, error=error)
 
 
+VariationFactory = Callable[[int, VariationProgress], Awaitable[VariationResult]]
+
+
 async def run_variation_batch(
     count: int,
-    factory: Callable[[int, VariationProgress], Awaitable[VariationResult]],
+    factory: VariationFactory,
     *,
     batch_deadline: float,
     max_concurrent: int = DEFAULT_MAX_CONCURRENT,
@@ -191,7 +199,9 @@ async def run_variation_batch(
             variation_results.append(
                 VariationResult(
                     index=i,
-                    error=VariationError(code="GATHER_ERROR", message=str(exc)),
+                    error=VariationError(
+                        code="GATHER_ERROR", message=f"Variation failed ({type(exc).__name__})."
+                    ),
                 )
             )
         else:
@@ -212,3 +222,54 @@ async def run_variation_batch(
         failed=failed,
         variations=variation_results,
     )
+
+
+async def run_provider_variations(
+    count: int,
+    factory: VariationFactory,
+    *,
+    batch_deadline: float,
+    close: Callable[[], Awaitable[None]],
+    product: Literal["seedance", "seedream", "seed_audio"],
+    seeds: Sequence[int | None] | None = None,
+    model_id: str | None = None,
+) -> VariationSummary:
+    """Isolate provider and storage failures and close the client after all tasks settle."""
+
+    async def generate(index: int, progress: VariationProgress) -> VariationResult:
+        try:
+            return await factory(index, progress)
+        except ProviderError as exc:
+            error = VariationError(
+                code=exc.code or "PROVIDER_ERROR",
+                message=exc.message,
+                request_id=exc.request_id,
+                retryable=exc.safe_to_retry,
+                ambiguous_completion=bool(exc.ambiguous_completion),
+            )
+        except ArtifactPersistenceError as exc:
+            error = persistence_variation_error(exc)
+        except Exception as exc:
+            # Exception strings may include private prompts, signed URLs or media.
+            error = VariationError(
+                code="UNEXPECTED_ERROR", message=f"Variation failed ({type(exc).__name__})."
+            )
+        return VariationResult(
+            index=index,
+            seed=seeds[index] if seeds else None,
+            request_id=error.request_id,
+            error=error,
+        )
+
+    try:
+        summary = await run_variation_batch(count, generate, batch_deadline=batch_deadline)
+    finally:
+        await close()
+    log_info(
+        f"{product}_variations_complete",
+        total=summary.total,
+        succeeded=summary.succeeded,
+        failed=summary.failed,
+        **({"model": model_id} if model_id else {}),
+    )
+    return summary

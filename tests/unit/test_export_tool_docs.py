@@ -363,7 +363,13 @@ def test_all_registration_gates_name_the_exact_environment_variables(
             "S3_SECRET_KEY",
             "S3_BUCKET",
         },
-        "_omnihuman": {"BYTEPLUS_OMNIHUMAN_ENABLED", "BYTEPLUS_CV_API_KEY"},
+        "_omnihuman": {
+            "BYTEPLUS_OMNIHUMAN_ENABLED",
+            "BYTEPLUS_CV_API_KEY",
+            "BYTEPLUS_CV_ACCESS_KEY",
+            "BYTEPLUS_CV_SECRET_KEY",
+            "BYTEPLUS_CV_SESSION_TOKEN",
+        },
         "_assets": {"BYTEPLUS_MODELARK_ACCESS_KEY", "BYTEPLUS_MODELARK_SECRET_KEY"},
         "_moderation": {
             "BYTEPLUS_MODELARK_ACCESS_KEY",
@@ -386,6 +392,9 @@ def test_all_registration_gates_name_the_exact_environment_variables(
             assert "always" in gate.lower()
         if entry.gate.__name__ in {"_omnihuman", "_asset_delete", "_moderation"}:
             assert "=true" in gate
+        if entry.gate.__name__ == "_omnihuman":
+            assert "BYTEPLUS_CV_API_KEY or both" in gate
+            assert "temporary" in gate
         if entry.gate.__name__ == "_moderation":
             assert "whitelist" in gate.lower()
             assert "shared" in gate.lower()

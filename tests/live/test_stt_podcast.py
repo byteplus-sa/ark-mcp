@@ -1,7 +1,7 @@
-"""Live test for speech_to_text with the podcast sample file.
+"""Live test for speech_to_text with MP3 audio.
 
-Requires a valid BYTEPLUS_SEED_SPEECH_API_KEY in .env and an audio file
-at out/pax_silica_podcast.mp3. Uses the FastMCP in-memory client transport.
+Requires a valid BYTEPLUS_SEED_SPEECH_API_KEY in the environment or .env.
+Uses local speech synthesis if out/pax_silica_podcast.mp3 is missing.
 
 Run with:
     uv run pytest tests/live/test_stt_podcast.py -v -s --force-enable-socket
@@ -11,51 +11,14 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from types import SimpleNamespace
-
-import pytest
-from fastmcp import Client
-
-from ark_mcp.config.env import get_settings
 
 SAMPLE_MP3 = Path(__file__).resolve().parents[2] / "out" / "pax_silica_podcast.mp3"
 OUTPUT_FILE = Path(__file__).resolve().parents[2] / "out" / "pax_silica_podcast_transcription.json"
 
 
-@pytest.fixture
-def live_server(monkeypatch: pytest.MonkeyPatch) -> object:
-    """Create a server reading real .env credentials."""
-    from ark_mcp.server import create_server
-
-    get_settings.cache_clear()
-    yield SimpleNamespace(mcp=create_server(get_settings()))
-    get_settings.cache_clear()
-
-
 class TestSpeechToTextPodcastLive:
-    async def test_transcribe_podcast_mp3(self, live_server: object, socket_enabled: None) -> None:
-        if not SAMPLE_MP3.is_file():
-            pytest.skip(f"Sample audio not found: {SAMPLE_MP3}")
-
-        mcp = live_server.mcp
-
-        async with Client(mcp) as client:
-            result = await client.call_tool(
-                "speech_to_text",
-                {
-                    "input": {
-                        "audio": {
-                            "audio_file_path": str(SAMPLE_MP3),
-                            "audio_format": "mp3",
-                        }
-                    }
-                },
-            )
-
-        assert not result.is_error, f"Tool error: {result.content}"
-        content = result.structured_content
-        assert content is not None, "No structured content returned"
-
+    async def test_transcribe_podcast_mp3(self, transcribe, tmp_path: Path) -> None:
+        content = await transcribe(SAMPLE_MP3)
         transcription = content["result"]
         text = transcription.get("text", "")
         utterances = transcription.get("utterances", [])
@@ -75,11 +38,10 @@ class TestSpeechToTextPodcastLive:
         if len(text) > 500:
             print(f"... ({len(text) - 500} more chars)")
 
-        OUTPUT_FILE.parent.mkdir(parents=True, exist_ok=True)
-        OUTPUT_FILE.write_text(
+        destination = OUTPUT_FILE if SAMPLE_MP3.is_file() else tmp_path / OUTPUT_FILE.name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(
             json.dumps(content, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
-        print(f"\n=== Result persisted to {OUTPUT_FILE} ===")
-
-        assert len(text) > 0, "Expected non-empty transcription"
+        print(f"\n=== Result persisted to {destination} ===")

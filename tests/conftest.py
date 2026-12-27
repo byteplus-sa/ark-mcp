@@ -7,6 +7,18 @@ from collections.abc import Iterator
 
 import pytest
 
+
+def pytest_configure(config: pytest.Config) -> None:
+    # Settings chooses its default env file at import time, before fixtures.
+    # Never combine developer credentials and test model bindings.
+    if not config.getoption("force_enable_socket", default=False):
+        os.environ["ARK_MCP_ENV_FILE"] = os.devnull
+        # A nested conftest can have imported Settings before this hook.
+        from ark_mcp.config.env import Settings
+
+        Settings.model_config["env_file"] = None
+
+
 _SETTINGS_ENV_PREFIXES = (
     "BYTEPLUS_",
     "MCP_",

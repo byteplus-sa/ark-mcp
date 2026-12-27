@@ -1,13 +1,12 @@
 """Synchronous Seed Audio 1.5 generation via ModelArk."""
 
-from __future__ import annotations
-
 from typing import Annotated, Any, Literal
 
 import httpx
-from pydantic import AfterValidator, BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field, field_validator
 
 from ark_mcp.domain.errors import NormalizedProviderError, ProviderError
+from ark_mcp.providers.audio_usage import DurationMs
 from ark_mcp.providers.modelark.client import ModelArkGateway
 from ark_mcp.security.url_policy import UrlValidationError, validate_url_syntax
 
@@ -44,17 +43,20 @@ class SeedAudioContent(BaseModel):
 
 
 class SeedAudioUsage(BaseModel):
-    duration_ms: int | None = Field(None, ge=0)
-    final_duration_ms: int | None = Field(None, ge=0)
+    duration_ms: DurationMs = None
+    final_duration_ms: DurationMs = None
 
 
 class SeedAudioModelArkResponse(BaseModel):
     id: str = Field(min_length=1)
     content: SeedAudioContent
     output_format: Literal["wav", "mp3", "pcm", "ogg_opus"] | None = None
-    usage: SeedAudioUsage = Field(
-        default_factory=lambda: SeedAudioUsage(duration_ms=None, final_duration_ms=None)
-    )
+    usage: SeedAudioUsage = Field(default_factory=SeedAudioUsage)
+
+    @field_validator("usage", mode="before")
+    @classmethod
+    def optional_usage(cls, value: object) -> object:
+        return value if isinstance(value, dict | SeedAudioUsage) else {}
 
 
 class SeedAudioModelArkService:
@@ -93,7 +95,7 @@ class SeedAudioModelArkService:
             if isinstance(payload, dict) and payload.get("error"):
                 raise ModelArkGateway.normalize_error(response, _OPERATION)
             return SeedAudioModelArkResponse.model_validate(payload), request_id
-        except ValueError:
+        except (ValueError, RecursionError):
             raise ProviderError(
                 NormalizedProviderError(
                     provider="modelark",

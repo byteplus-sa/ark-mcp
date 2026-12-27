@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from unittest.mock import Mock
 
 import pytest
+import respx
 from fastmcp.tools import ToolResult
 
 from ark_mcp.artifacts.store import ArtifactPersistenceError, PresignedArtifact
@@ -16,6 +18,7 @@ from ark_mcp.providers.vision_cv.schemas import (
     OmniHumanSubmission,
     OmniHumanTaskResult,
 )
+from ark_mcp.runtime import BudgetExceededError, CostEstimate, get_principal, get_runtime
 from ark_mcp.security.auth_context import AuthContext
 from ark_mcp.tools.omnihuman_cancel_task import (
     OmniHumanCancelTaskInput,
@@ -259,6 +262,53 @@ class TestCreate:
             OmniHumanCreateTaskInput(image=IMAGE_URL, audio=AUDIO_URL, prompt="x" * 2001)
 
 
+class TestSubmissionBudget:
+    @pytest.fixture(autouse=True)
+    def limit(self, omnihuman_env: None, monkeypatch: pytest.MonkeyPatch) -> None:
+        from ark_mcp.config.env import get_settings
+
+        monkeypatch.setenv("DAILY_BUDGET_USD", "21")
+        get_settings.cache_clear()
+
+    async def test_reserves_before_dispatch_and_retains_accepted_task(
+        self, fake_ctx: FakeContext, submitted: list[object]
+    ) -> None:
+        request = OmniHumanCreateTaskInput(image=IMAGE_URL, audio=AUDIO_URL)
+        ledger = get_runtime(fake_ctx).budget_ledger
+        hold = await ledger.reserve(get_principal(fake_ctx), CostEstimate("video", 0.01))
+        with pytest.raises(BudgetExceededError):
+            await omnihuman_create_task(request, fake_ctx)
+        assert not submitted
+        await ledger.release(hold)
+        result = await omnihuman_create_task(request, fake_ctx)
+        assert isinstance(result, OmniHumanCreateTaskOutput)
+        with pytest.raises(BudgetExceededError):
+            await omnihuman_create_task(request, fake_ctx)
+        assert len(submitted) == 1
+
+    @pytest.mark.parametrize("ambiguous", [True, False])
+    async def test_only_definitive_refusal_releases_budget(
+        self, fake_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch, ambiguous: bool
+    ) -> None:
+        async def refuse(_self: OmniHumanService, _request: object) -> OmniHumanSubmission:
+            error = provider_error()
+            error.error.ambiguous_completion = ambiguous
+            raise error
+
+        monkeypatch.setattr(OmniHumanService, "create", refuse)
+        result = await omnihuman_create_task(
+            OmniHumanCreateTaskInput(image=IMAGE_URL, audio=AUDIO_URL), fake_ctx
+        )
+        assert isinstance(result, ToolResult) and result.is_error
+        ledger = get_runtime(fake_ctx).budget_ledger
+        owner = get_principal(fake_ctx)
+        if ambiguous:
+            with pytest.raises(BudgetExceededError):
+                await ledger.reserve(owner, CostEstimate("video", 0.01))
+        else:
+            await ledger.reserve(owner, CostEstimate("video", 21.0))
+
+
 class TestGet:
     @pytest.mark.parametrize("status", ["queued", "running"])
     async def test_in_progress_has_no_output(
@@ -359,6 +409,35 @@ class TestGet:
         assert isinstance(result, OmniHumanTaskOutput)
         assert result.persistence == "not_requested"
         assert str(result.source_url) == VIDEO_URL
+
+    @respx.mock
+    async def test_foreground_preserves_signed_url_and_estimates_expiry_per_poll(
+        self, fake_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        await record_owner(fake_ctx)
+        source = "https://cdn.tiktokcdn.com:443/a%2Fb.mp4?sig=a%2Bb%3D&key=1&key=2"
+        respx.post().respond(
+            200, json={"code": 10000, "data": {"status": "done", "video_url": source}}
+        )
+        clock = Mock()
+        monkeypatch.setattr("ark_mcp.providers.vision_cv.omnihuman.datetime", clock)
+        monkeypatch.setattr(
+            "ark_mcp.security.url_policy.system_resolver", Mock(side_effect=AssertionError)
+        )
+        request = OmniHumanGetTaskInput(task_id="oh-1", persist_output=False)
+        for minute in (0, 30):
+            now = datetime(2026, 1, 1, 1, minute, tzinfo=UTC)
+            clock.now.return_value = now
+            result = await omnihuman_get_task(request, fake_ctx)
+            assert isinstance(result, OmniHumanTaskOutput)
+            assert result.source_url == source
+            assert result.source_expires_at == (now + timedelta(hours=1)).isoformat()
+        description = OmniHumanTaskOutput.model_fields["source_expires_at"].description
+        assert (
+            description
+            and "estimate" in description.lower()
+            and "first poll" not in description.lower()
+        )
 
     async def test_persist_output_requires_task_execution(
         self, fake_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch

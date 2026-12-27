@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 from collections.abc import Awaitable, Callable
+from io import BytesIO
 from typing import Literal
 from urllib.parse import urljoin, urlunsplit
 
@@ -170,9 +171,13 @@ class SafeDownloader:
                 raise SafeDownloadError(code, message, retryable=False)
 
             try:
-                response = await self._request_pinned(validated, max_bytes=max_bytes)
+                response, body = await self._request_pinned(validated, max_bytes=max_bytes)
             except SafeDownloadError:
                 raise
+            except httpx.DecodingError as exc:
+                raise SafeDownloadError(
+                    "http_error", "Provider output could not be decoded.", retryable=False
+                ) from exc
             except httpx.TimeoutException as exc:
                 log_warning("download_timeout", error=type(exc).__name__)
                 raise SafeDownloadError(
@@ -207,17 +212,14 @@ class SafeDownloader:
                         f"Provider output download returned HTTP {response.status_code}.",
                         retryable=retryable,
                     )
+                content_type = _content_type(response)
                 log_info(
                     "download_complete",
-                    bytes=len(response.content),
-                    content_type=_content_type(response),
+                    bytes=len(body),
+                    content_type=content_type,
                     redirects=redirect_count,
                 )
-                return DownloadedMedia(
-                    body=response.content,
-                    content_type=_content_type(response),
-                    final_url=current_url,
-                )
+                return DownloadedMedia(body=body, content_type=content_type, final_url=current_url)
 
             location = response.headers.get("location")
             if not location:
@@ -247,7 +249,7 @@ class SafeDownloader:
         validated: ValidatedUrl,
         *,
         max_bytes: int,
-    ) -> httpx.Response:
+    ) -> tuple[httpx.Response, bytes]:
         """Connect to a validated IP while preserving Host and TLS SNI."""
         address = validated.addresses[0]
         connect_url = _connect_url(validated, address)
@@ -260,15 +262,9 @@ class SafeDownloader:
             headers=headers,
             extensions=extensions,
         ) as response:
-            if response.is_redirect:
-                # A redirect body is irrelevant and may itself be oversized. Return
-                # only the metadata needed by the hop-by-hop redirect policy.
-                return httpx.Response(
-                    status_code=response.status_code,
-                    headers=response.headers,
-                    request=response.request,
-                    extensions=response.extensions,
-                )
+            # A large error page must not hide an expired or retryable status.
+            if response.is_redirect or response.is_error:
+                return response, b""
 
             content_length = response.headers.get("content-length")
             if content_length is not None:
@@ -283,22 +279,18 @@ class SafeDownloader:
                         retryable=False,
                     )
 
-            body = bytearray()
+            # aiter_bytes has already decoded Content-Encoding. Constructing
+            # another Response with the original headers would decode it twice.
+            body = BytesIO()
             async for chunk in response.aiter_bytes():
-                body.extend(chunk)
-                if len(body) > max_bytes:
+                if body.tell() + len(chunk) > max_bytes:
                     raise SafeDownloadError(
                         "too_large",
                         f"Provider output exceeds the {max_bytes}-byte artifact limit.",
                         retryable=False,
                     )
-            return httpx.Response(
-                status_code=response.status_code,
-                headers=response.headers,
-                content=bytes(body),
-                request=response.request,
-                extensions=response.extensions,
-            )
+                body.write(chunk)
+            return response, body.getvalue()
 
     async def close(self) -> None:
         """Close the underlying HTTP connection pool."""

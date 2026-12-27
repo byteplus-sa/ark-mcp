@@ -72,12 +72,6 @@ def overwrite_field() -> Any:
     )
 
 
-def _suffix(label: str, position: int, target: LocalExportTarget) -> str:
-    if target.is_dir or position == 0:
-        return ""
-    return f"-{label}"
-
-
 async def _apply(
     result: BaseModel, fields: tuple[str, ...], target: LocalExportTarget, ctx: Context
 ) -> BaseModel:
@@ -92,7 +86,7 @@ async def _apply(
         if ref is None:
             return None
         exported = await export_ref(
-            store, ref, target, auth=auth, suffix=_suffix(label, position, target)
+            store, ref, target, auth=auth, suffix=target.suffix_for(ref, position, label)
         )
         position += 1
         return exported

@@ -34,7 +34,7 @@ def is_asset_uri(value: object) -> bool:
 
 def validate_asset_id(asset_id: str) -> str:
     """Validate a bare asset ID and return it unchanged."""
-    if not _ASSET_ID_PATTERN.match(asset_id):
+    if not _ASSET_ID_PATTERN.fullmatch(asset_id):
         raise AssetUriError(
             "Invalid asset ID. Expected an ID such as 'asset-20260318035710-kctzf' "
             "(letters, digits, '-' and '_' only)."

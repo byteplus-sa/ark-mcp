@@ -13,6 +13,7 @@ from pydantic import (
     BeforeValidator,
     Field,
     StringConstraints,
+    field_validator,
     model_validator,
 )
 
@@ -349,8 +350,17 @@ class AssetDeleteInput(_AssetOrGroupTarget):
     confirm: Literal[True] = Field(..., description="Must be true; deletion is irreversible.")
     cascade: bool = Field(
         False,
+        strict=True,
         description="Group deletes only: also delete its assets. Non-empty groups are refused without it.",
     )
+
+    @field_validator("confirm", mode="before")
+    @classmethod
+    def _explicit_confirmation(cls, value: object) -> object:
+        # Literal[True] also accepts 1 through Python equality.
+        if value is not True:
+            raise ValueError("Deletion requires the JSON boolean true.")
+        return value
 
 
 class AssetDeleteResult(BaseModel):
@@ -370,7 +380,7 @@ class VerificationStartInput(BaseModel):
     callback_url: str | None = Field(
         None,
         description=(
-            "HTTPS redirect page after verification (receives bytedToken and resultCode; "
+            "HTTPS redirect without embedded credentials (receives bytedToken and resultCode; "
             "10000 = success). Defaults to BYTEPLUS_MODELARK_ASSET_VERIFY_CALLBACK_URL."
         ),
     )

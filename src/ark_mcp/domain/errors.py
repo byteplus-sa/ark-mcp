@@ -1,8 +1,7 @@
 """Normalized provider error model.
 
-Provider validation, moderation, access, quota, and execution failures are
-returned as tool results with ``isError: true``, structured content, and a
-concise correction path. This module provides both a Pydantic model
+Provider failures are returned as text-only MCP errors or embedded per-item
+errors for partial results. This module provides both a Pydantic model
 (``NormalizedProviderError``) for structured output and an exception class
 (``ProviderError``) that wraps it for raising within the server.
 """
@@ -42,7 +41,10 @@ class NormalizedProviderError(BaseModel):
         default=None,
         description="Provider request ID for reconciliation (Seed Audio X-Api-Request-Id or ModelArk request ID).",
     )
-    retryable: bool = Field(..., description="Whether the operation can be safely retried.")
+    retryable: bool = Field(
+        ...,
+        description="Whether the failure is transient. Ambiguous completion overrides this flag.",
+    )
     ambiguous_completion: bool | None = Field(
         default=None,
         description="True if a mutation failed after dispatch or returned 5xx; it may have succeeded.",
@@ -101,3 +103,8 @@ class ProviderError(Exception):
     @property
     def ambiguous_completion(self) -> bool | None:
         return self.error.ambiguous_completion
+
+    @property
+    def safe_to_retry(self) -> bool:
+        """A transient failure can still conceal an accepted, billable request."""
+        return self.retryable and not self.ambiguous_completion

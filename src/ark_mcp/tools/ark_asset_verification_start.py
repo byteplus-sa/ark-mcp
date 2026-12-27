@@ -3,27 +3,30 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from fastmcp import Context
 from fastmcp.tools import ToolResult
 
-from ark_mcp.config.env import get_settings
+from ark_mcp.config.env import get_settings, validate_asset_callback_url
 from ark_mcp.domain.errors import ProviderError
 from ark_mcp.observability.logger import info as log_info
 from ark_mcp.providers.modelark.assets import AssetService
 from ark_mcp.tools._asset_models import VerificationStartInput, VerificationStartOutput
 from ark_mcp.tools._asset_shared import asset_call
+from ark_mcp.tools._catalog import tool_annotations
 from ark_mcp.tools._errors import provider_error_result
 
 _TOKEN_VALIDITY = timedelta(minutes=30)
 
 
 def _with_language(link: str, language: str) -> str:
-    if not link or "lng=" in link:
+    # Keep signed query bytes intact, including any existing language selection.
+    page, marker, fragment = link.partition("#")
+    if any(key == "lng" for key, _ in parse_qsl(urlsplit(page).query, keep_blank_values=True)):
         return link
-    separator = "&" if "?" in link else "?"
-    return f"{link}{separator}lng={language}"
+    separator = "&" if "?" in page else "?"
+    return f"{page}{separator}lng={language}{marker}{fragment}"
 
 
 async def ark_asset_verification_start(
@@ -42,9 +45,7 @@ async def ark_asset_verification_start(
             "callback_url is required (or set BYTEPLUS_MODELARK_ASSET_VERIFY_CALLBACK_URL): "
             "the person is redirected there after verification."
         )
-    parsed = urlsplit(callback_url)
-    if parsed.scheme != "https" or not parsed.hostname:
-        raise ValueError("callback_url must be an HTTPS URL.")
+    validate_asset_callback_url(callback_url, "callback_url")
 
     async def _start(service: AssetService) -> dict[str, str]:
         return await service.create_verification_session(
@@ -69,9 +70,4 @@ async def ark_asset_verification_start(
     )
 
 
-TOOL_ANNOTATIONS = {
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": False,
-    "openWorldHint": True,
-}
+TOOL_ANNOTATIONS = tool_annotations()

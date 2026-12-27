@@ -90,7 +90,8 @@ and MCP entry until the staged version passes verification.
 Read [credentials.md](references/credentials.md) before handling credentials.
 
 1. Ask which capabilities are needed if unspecified. ModelArk, Seed Speech,
-   and Vision AI each use their own credentials. Keep whitelist and
+   and Vision AI each use their own credentials. For OmniHuman, configure
+   only the requested Vision AI bearer or signing mode. Keep whitelist and
    destructive-operation flags off.
 2. Create a minimal blank `.env` in a private directory outside the checkout,
    with owner-only access. Preserve an existing file without reading or

@@ -23,6 +23,7 @@ from ark_mcp.tools._asset_shared import (
     resolve_subject_group,
     wait_until_terminal,
 )
+from ark_mcp.tools._catalog import tool_annotations
 from ark_mcp.tools._errors import format_provider_error_text, provider_error_result
 from ark_mcp.tools._task_execution import context_log
 
@@ -35,9 +36,8 @@ async def ark_asset_create(input: AssetCreateInput, ctx: Context) -> AssetCreate
     """Add files of ONE subject to a private asset group and return asset:// URIs for Seedance.
 
     Target a group_id (AIGC, or a verified person's LivenessFace group) or a subject name.
-    Waits until each asset is Active or Failed by default. In prompts, refer to references as
-    'Image 1', 'Video 1'. Image references are verified with Seedance 2.5; video/audio untested. Requires
-    Advanced Creation Rights and AK/SK.
+    Waits for Active or Failed by default. In prompts use 'Image 1', 'Video 1' or 'Audio 1'
+    by position. Requires Advanced Creation Rights and AK/SK.
     """
     urls: list[str | None] = []
     types: list[AssetTypeName | None] = []
@@ -80,6 +80,7 @@ async def ark_asset_create(input: AssetCreateInput, ctx: Context) -> AssetCreate
             group_id = input.group_id or ""
 
         items: list[AssetCreateItem] = []
+        uncertain = False
         for index, source in enumerate(input.sources):
             try:
                 asset_id = await service.create_asset(
@@ -91,10 +92,11 @@ async def ark_asset_create(input: AssetCreateInput, ctx: Context) -> AssetCreate
                     project_name=input.project_name,
                 )
             except ProviderError as exc:
+                uncertain |= bool(exc.ambiguous_completion)
                 items.append(
                     AssetCreateItem(
                         index=index,
-                        error=format_provider_error_text(exc.error.model_dump(mode="json")),
+                        error=format_provider_error_text(exc),
                     )
                 )
                 continue
@@ -126,7 +128,7 @@ async def ark_asset_create(input: AssetCreateInput, ctx: Context) -> AssetCreate
         return AssetCreateOutput(
             group_id=group_id,
             group_created=group_created,
-            group_created_empty=group_created and not created_ids,
+            group_created_empty=group_created and not created_ids and not uncertain,
             items=items,
             all_active=bool(items) and all(item.status == "Active" for item in items),
         )
@@ -137,9 +139,4 @@ async def ark_asset_create(input: AssetCreateInput, ctx: Context) -> AssetCreate
         return provider_error_result(exc)
 
 
-TOOL_ANNOTATIONS = {
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": False,
-    "openWorldHint": True,
-}
+TOOL_ANNOTATIONS = tool_annotations()

@@ -70,7 +70,17 @@ test("image and video tables distinguish defaults, custom IDs and gated models",
   );
   assert.match(video, /Draft window 14 days/);
   assert.match(video, /7 for creation before 2026-10-28 10:00 UTC\+8/);
-  assert.match(video, /1080p \(default\) or 4K finals/);
+  assert.match(video, /Regular 2\.5 supports .*4K generation and Draft finals/);
+  assert.match(video, /480p Drafts with 1080p \(default\) or 4K finals/);
+  assert.match(video, /Seedance 2\.5 Flash \|[^\n]*own token rates/);
+  assert.match(video, /Both 2\.6 variants.*token rates.*resolution/);
+  assert.match(video, /\/ark-mcp\/runtime\/#seedance-pricing/);
+  assert.match(video, /flat estimate that understates spend/);
+  assert.match(video, /gen_task_get.*reservations.*completion tokens once/);
+  assert.doesNotMatch(
+    video,
+    /not confirmed by current model-specific provider docs|static cost previews|without token settlement/i,
+  );
   assert.match(video, /explicit lists must add/);
   assert.match(video, /discovery does not verify entitlement/);
   assert.match(video, /Seedance 2\.0 Fast/);
@@ -91,6 +101,7 @@ test("Seedance 2.6 distinguishes regular 4K from Flash 480p", () => {
   );
   assert.match(regular, /seedance_2_6`.*720p\/1080p\/4K.*no Draft/);
   assert.match(flash, /seedance_2_6_flash.*480p\/720p\/1080p.*no Draft/);
+  assert.match(flash, /480p.*dedicated.*rate/);
   assert.doesNotMatch(flash, /4K|preview/i);
   assert.doesNotMatch(regular, /480p/);
 });

@@ -93,10 +93,14 @@ async def _events(
             raise _error(
                 "OUTPUT_TOO_LARGE", "TTS response exceeds the wire size limit.", request_id
             )
+        # Only search newly received bytes. Keep the incomplete line across
+        # reads and discard the consumed prefix once per chunk.
+        search = len(buffer)
         buffer.extend(chunk)
-        while b"\n" in buffer:
-            line, _, remaining = buffer.partition(b"\n")
-            buffer = remaining
+        start = 0
+        while (end := buffer.find(b"\n", search)) != -1:
+            line = buffer[start:end]
+            start = search = end + 1
             event = _parse_event(line, request_id)
             if event is not None:
                 if event.get("event") != "audio":
@@ -106,6 +110,7 @@ async def _events(
                             "OUTPUT_TOO_LARGE", "TTS metadata exceeds the size limit.", request_id
                         )
                 yield event
+        del buffer[:start]
         if len(buffer) > MAX_EVENT_BYTES:
             raise _error("OUTPUT_TOO_LARGE", "TTS event exceeds the size limit.", request_id)
     if buffer.strip():

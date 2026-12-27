@@ -71,6 +71,11 @@ each provider request. Processing waits (`wait_until_active`), `CreateAsset`
 spacing, and verification polling therefore never block a Seedance asset
 preflight running at the same time.
 
+**Check individual results before retrying an upload.** A missing or malformed
+creation ID leaves the provider outcome uncertain. The tool preserves the
+other source results and keeps `group_created_empty` false. Inspect the
+group's members before retrying or deleting it.
+
 ## Workflows
 
 ### Inspect an existing content block
@@ -98,7 +103,8 @@ live success remains unverified. See [moderation.md](moderation.md) for bounds.
 
 ### Verified real person → Seedance
 
-1. `ark_asset_verification_start` with an HTTPS `callback_url`. Send the
+1. Call `ark_asset_verification_start` with an HTTPS `callback_url` you control.
+   Use a valid port and omit embedded credentials. Send the
    `h5_link` **only** to the person being verified; they consent and complete
    the liveness check themselves.
 2. `ark_asset_verification_result` with the token (use `wait_seconds` to
@@ -118,7 +124,7 @@ see them.
 `ark_asset_delete` then registers. Inspect the target first with
 `ark_asset_list` (`asset_ids`) or `ark_asset_group_list` (`group_ids`), and
 list a group's members with `ark_asset_list` (`group_ids`). Pass the exact
-ID and `confirm: true`:
+ID and `confirm: true`. Both `confirm` and `cascade` require JSON booleans.
 
 ```json
 {"input":{"asset_id":"asset-EXAMPLE","confirm":true}}
@@ -131,6 +137,10 @@ is refused with `asset_group_not_empty`; delete its assets first, or add
 ```json
 {"input":{"group_id":"group-EXAMPLE","confirm":true,"cascade":true}}
 ```
+
+**Without cascade, deletion requires a verified empty group.** An unknown
+group type, a malformed response, or an empty page with a continuation token
+stops the deletion. Inspect the group and its remaining pages before retrying.
 
 The AIGC group deletion path was verified live with a remaining asset: both
 the group and that asset returned 404 afterward. If a delete call times out or
@@ -147,8 +157,9 @@ directed by Stephen Chow) is billed at 1.1× the video price.
 
 | Tool family | Behaviour |
 |---|---|
-| Seedance 2.0 / 2.5 / 2.6 (`images`, `videos`, `audios`) | The server passes `asset://` through unchanged. Live provider testing confirmed an image asset on regular 2.5. Video/audio assets, 2.0, 2.5 Flash and both 2.6 models remain unverified. With AK/SK set, a `GetAsset` preflight (`SEEDANCE_ASSET_PREFLIGHT`) stops the call before billing if an asset is `Processing` or `Failed`. An asset the account can't look up does not block. |
-| Seedream (`images`) and Seed Audio (`audio_references`, `image_reference`) | **Not native.** The provider returned HTTP 400 in the 2026-09-24 probe. With `BYTEPLUS_MODELARK_ASSET_REFERENCE_MODE=off` (default) the tool rejects `asset://` locally. With `resolve` (experimental, needs AK/SK) it swaps in the asset's temporary `GetAsset` URL after checking it is `Active` and the right type. |
+| Seedance 2.0 / 2.5 / 2.6 (`images`, `videos`, `audios`) | The server forwards `asset://` unchanged. Live runs verified an image on regular 2.5 and paired video and audio on 2.0. Asset references on 2.5 Flash and both 2.6 variants remain unverified live. With AK/SK, `SEEDANCE_ASSET_PREFLIGHT` stops submission if `GetAsset` reports `Processing` or `Failed`. An unreadable asset does not block submission. |
+| Seedream (`images`) and Seed Audio 1.0 (`audio_references`, `image_reference`) | The default `BYTEPLUS_MODELARK_ASSET_REFERENCE_MODE=off` rejects `asset://` locally. With `resolve` (experimental, needs AK/SK) the server fetches the asset in the configured project and substitutes its temporary URL. The asset must be `Active` with the requested ID and media type. A conflicting project stops resolution. |
+| Seed Audio 1.5 | Rejects `asset://` in both modes. Use HTTPS or Base64 for audio and image references. |
 | Everything else (understanding, speech-to-text) | Rejected. |
 
 > **Resolve mode caveat.** In resolve mode the model receives an ordinary URL,
@@ -181,7 +192,9 @@ directed by Stephen Chow) is billed at 1.1× the video price.
   arguments. Prefer a dedicated IAM user scoped to the asset project, or STS
   keys with a session token.
 - The verification `h5_link` embeds temporary credentials. The server never
-  logs it or the token.
+  logs it or the token. An unusable token or unsafe link leaves session creation
+  unresolved. Avoid automatically submitting a second request. A token echoed
+  in the group ID is rejected.
 - `CreateAsset` source URLs pass the same SSRF policy as other media URLs.
   `asset://` is never fetched by the server.
 - `skip_moderation` is off by default and only takes effect after content

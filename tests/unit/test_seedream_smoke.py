@@ -5,7 +5,6 @@ import hashlib
 import importlib.util
 import json
 import sys
-from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -13,8 +12,10 @@ from uuid import uuid4
 
 import pytest
 from fastmcp import Client, FastMCP
+from pyvips import Image
 
 from ark_mcp.config.env import get_settings
+from tests.fixtures.images import solid_image
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "smoke_seedream55.py"
 MODEL = "dola-seedream-5-5-261028"
@@ -48,14 +49,21 @@ def settings(monkeypatch):
 
 
 def image_bytes(format="PNG", transparent=False, size=(1024, 1024)):
-    from PIL import Image
-
-    image = Image.new("RGBA" if transparent else "RGB", size, (255, 0, 0))
+    image = solid_image(size, (255, 0, 0, 255) if transparent else (255, 0, 0))
     if transparent:
-        image.putpixel((0, 0), (0, 0, 0, 0))
-    stream = BytesIO()
-    image.save(stream, format=format)
-    return stream.getvalue()
+        image = image.draw_rect((0, 0, 0, 0), 0, 0, 1, 1, fill=True)
+    return image.write_to_buffer(f".{format.lower()}")
+
+
+def test_minimum_size_preserves_exact_output_checks(smoke, settings):
+    options = smoke.parser().parse_args(["--minimal"])
+    cases = smoke.build_cases(settings, minimal=options.minimal, pro_model=PRO_MODEL, max_cases=6)
+    assert len(cases) == 6
+    assert all(case.request.size == "960x960" and case.request.variations == 1 for case in cases)
+    opaque = cases[0]
+    assert smoke.inspect_image(image_bytes("JPEG", size=(960, 960)), opaque)["width"] == 960
+    with pytest.raises(smoke.SmokeFailure, match="image_format_or_dimensions"):
+        smoke.inspect_image(image_bytes("JPEG"), opaque)
 
 
 def generation(data, format="jpeg", metadata=None):
@@ -147,8 +155,6 @@ def test_execution_gate_rejects_invalid_flags_before_client(smoke, arguments, mo
 
 
 def test_matrix_uses_synthetic_references_and_explicit_pro(smoke, settings):
-    from PIL import Image
-
     cases = smoke.build_cases(settings)
     assert [case.name for case in cases] == list(smoke.BASE_CASES)
     assert cases[0].request.images is None
@@ -156,18 +162,18 @@ def test_matrix_uses_synthetic_references_and_explicit_pro(smoke, settings):
     assert cases[1].request.background == "transparent"
     for case in cases[2:]:
         reference = case.request.images[0]
-        with Image.open(BytesIO(base64.b64decode(reference.data))) as image:
-            assert image.format == "PNG"
-            assert image.size == (1024, 1024)
-            assert image.mode == "RGB"
+        image = Image.pngload_buffer(base64.b64decode(reference.data), fail_on="warning")
+        assert (image.width, image.height) == (1024, 1024)
+        assert image.interpretation == "srgb" and image.bands == 3
     assert cases[3].request.point.x == 500
     assert cases[4].request.bbox.x1 == 250
     cases = smoke.build_cases(settings, pro_model=PRO_MODEL, max_cases=6)
     pro = cases[-1]
     assert pro.name == "pro-transparent"
     assert pro.request.model == PRO_MODEL
-    with Image.open(BytesIO(base64.b64decode(pro.request.images[0].data))) as image:
-        assert image.getextrema()[3] == (0, 255)
+    image = Image.pngload_buffer(base64.b64decode(pro.request.images[0].data), fail_on="warning")
+    assert image.bands == 4 and image.hasalpha()
+    assert (image[3].min(), image[3].max()) == (0, 255)
 
 
 @pytest.mark.parametrize(
@@ -234,6 +240,8 @@ async def test_persisted_bytes_verify_format_dimensions_alpha_and_metadata(
     result = await smoke.verify_output(client, case, output, tmp_path, timeout=1)
     assert result["observed"]["width"] == 1024
     assert result["observed"]["has_transparency"] is transparent
+    assert result["observed"]["alpha_min"] == (0 if transparent else 255)
+    assert result["observed"]["alpha_max"] == 255
     assert result["provider_metadata"] == {"size": None, "output_format": None, "background": None}
     assert result["requested"]["output_format"] == format.lower()
     saved = tmp_path / result["file"]
@@ -276,11 +284,7 @@ async def test_output_validation_rejects_invalid_persistence_and_media(
     elif problem == "no-alpha":
         data = image_bytes("PNG")
     elif problem == "all-transparent":
-        from PIL import Image
-
-        stream = BytesIO()
-        Image.new("RGBA", (1024, 1024), (0, 0, 0, 0)).save(stream, format="PNG")
-        data = stream.getvalue()
+        data = solid_image((1024, 1024), (0, 0, 0, 0)).pngsave_buffer()
     output = generation(data, "png")
     artifact = output["artifacts"][0]
     if problem == "unpersisted":

@@ -61,9 +61,12 @@ Preview the UHD request with these `arguments.input` values.
 }
 ```
 
-Above 4,624,220 requested pixels, the preview and daily budget use $0.079 per
-output plus $0.008 per input reference per variation.
-[ModelArk pricing](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/model-pricing)
+For Seedream 5.5, the list rate is $0.020 at 1K or 1.5K and $0.035 at the
+default 2K, plus $0.008 per reference per variation. The preview uses fresh
+account rates where available. Above 4,624,220 requested pixels, the preview
+and daily budget use $0.079 per output plus $0.008 per input reference per
+variation. See [Seedream pricing](/ark-mcp/runtime/#seedream-pricing) and
+[ModelArk pricing](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/model-pricing).
 
 ### Output Checks and Scope
 

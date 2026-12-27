@@ -118,9 +118,12 @@ wire size is bounded from the audio artifact cap plus metadata.
 `BYTEPLUS_REQUEST_TIMEOUT_MS` bounds total stream wall-clock time as well as
 the existing per-read timeout. No new environment settings are introduced.
 
-The published TTS 3.0 rate is **USD 20 per million characters**, including
-**SSML and audio tags**, not just spoken text. This is the published rate, not
-a verified account-specific quote.
+The [published TTS 3.0 rate](https://docs.byteplus.com/docs/en/byteplusvoice/TTS_Billing.md)
+is **USD 20 per million billable characters**, including **SSML and audio
+tags**. The local estimate counts Han ideographs twice and each other Unicode
+code point once. For example, two Han ideographs and one punctuation mark
+cost five units. The 10,000-character input limit uses the unweighted length.
+Actual charges depend on your account.
 
 The server makes one attempt per job. Connection failures before dispatch
 and definitive HTTP rejections release the budget reservation. The HTTP

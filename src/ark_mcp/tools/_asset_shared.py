@@ -141,43 +141,50 @@ async def resolve_subject_group(
     Returns ``(group, created)``. Raises ``ValueError`` when two or more groups
     share the exact name, so the caller never writes into an arbitrary one.
     """
-    resolved_project = project_name or get_settings().modelark_project_name
-    async with _subject_lock(resolved_project, subject):
-        return await _resolve_subject_group_unlocked(
-            service,
-            subject=subject,
-            description=description,
-            project_name=project_name,
-            create_if_missing=create_if_missing,
+    project = project_name or get_settings().modelark_project_name
+    async with _subject_lock(project, subject):
+        group = await _find_subject_group(service, subject, project)
+        if group is not None:
+            return group, False
+        if not create_if_missing:
+            raise ValueError(f"No AIGC asset group is named '{subject}'.")
+        group_id = await service.create_group(
+            name=subject, description=description, project_name=project
         )
+        log_info("asset_group_created", group_id=group_id)
+        return AssetGroup(
+            group_id=group_id,
+            name=subject,
+            description=description or "",
+            group_type="AIGC",
+            project_name=project,
+        ), True
 
 
-async def _resolve_subject_group_unlocked(
-    service: AssetService,
-    *,
-    subject: str,
-    description: str | None,
-    project_name: str | None,
-    create_if_missing: bool,
-) -> tuple[AssetGroup, bool]:
-    matches: list[AssetGroup] = []
+async def _find_subject_group(
+    service: AssetService, subject: str, project: str
+) -> AssetGroup | None:
+    matches: dict[str, AssetGroup] = {}
     next_token: str | None = None
-    for _ in range(20):  # bounded scan: at most 20 pages of fuzzy matches
-        token = next_token
-
-        async def _page(token: str | None = token) -> tuple[list[AssetGroup], str | None]:
-            return await service.list_groups(
+    for _ in range(20):
+        groups, next_token = await retrying(
+            partial(
+                service.list_groups,
                 name=subject,
                 group_ids=None,
                 group_type="AIGC",
                 max_results=100,
-                next_token=token,
+                next_token=next_token,
                 sort_order=None,
-                project_name=project_name,
+                project_name=project,
             )
-
-        groups, next_token = await retrying(_page)
-        matches.extend(group for group in groups if group.name == subject)
+        )
+        for group in groups:
+            if group.name != subject:
+                continue
+            if group.group_type != "AIGC" or (group.project_name and group.project_name != project):
+                raise ValueError("asset_group_scan_incomplete: Unexpected group type or project.")
+            matches[group.group_id] = group
         if not next_token:
             break
     else:
@@ -187,30 +194,11 @@ async def _resolve_subject_group_unlocked(
         )
 
     if len(matches) > 1:
-        ids = ", ".join(group.group_id for group in matches)
         raise ValueError(
             f"ambiguous_asset_group: {len(matches)} AIGC groups are named '{subject}' "
-            f"({ids}). Pass group_id explicitly."
+            f"({', '.join(matches)}). Pass group_id explicitly."
         )
-    if matches:
-        return matches[0], False
-    if not create_if_missing:
-        raise ValueError(f"No AIGC asset group is named '{subject}'.")
-
-    group_id = await service.create_group(
-        name=subject, description=description, project_name=project_name
-    )
-    log_info("asset_group_created", group_id=group_id)
-    return (
-        AssetGroup(
-            group_id=group_id,
-            name=subject,
-            description=description or "",
-            group_type="AIGC",
-            project_name=project_name or get_settings().modelark_project_name,
-        ),
-        True,
-    )
+    return next(iter(matches.values()), None)
 
 
 def infer_asset_type(*, url: str | None, object_key: str | None) -> AssetTypeName | None:
@@ -352,8 +340,8 @@ async def resolve_asset_references(
     """
     if not items or not any(is_asset_uri(item.get("url")) for item in items):
         return items
-    mode = get_settings().modelark_asset_reference_mode
-    if mode == "off":
+    settings = get_settings()
+    if settings.modelark_asset_reference_mode == "off":
         raise ValueError(
             f"{product} does not accept asset:// references; only Seedance uses them "
             "natively. Set BYTEPLUS_MODELARK_ASSET_REFERENCE_MODE=resolve (experimental: "
@@ -363,15 +351,19 @@ async def resolve_asset_references(
 
     async def _resolve(service: AssetService) -> dict[str, Asset]:
         resolved: dict[str, Asset] = {}
+        project = settings.modelark_project_name
         for asset_id in dict.fromkeys(wanted):
             try:
-                resolved[asset_id] = await _get_asset(service, asset_id, None)
+                asset = await _get_asset(service, asset_id, project)
             except ProviderError as exc:
                 raise ValueError(
                     f"asset_not_resolvable: {asset_id} could not be looked up "
                     f"({exc.error.code or exc.error.message}). Assets authorized by other "
                     "accounts and copyright IP assets can only be used with Seedance."
                 ) from exc
+            if asset.project_name and asset.project_name != project:
+                raise ValueError("asset_not_resolvable: Asset belongs to a different project.")
+            resolved[asset_id] = asset
         return resolved
 
     resolved = await asset_call(ctx, _resolve)
@@ -384,9 +376,9 @@ async def resolve_asset_references(
         asset = resolved[parse_asset_uri(url)]
         if asset.status != "Active" or not asset.preview_url:
             raise ValueError(f"asset_not_active: {asset.asset_id} is {asset.status or 'unknown'}.")
-        if asset.asset_type and asset.asset_type != expected_type:
+        if asset.asset_type != expected_type:
             raise ValueError(
-                f"asset_type_mismatch: {asset.asset_id} is {asset.asset_type}, but this "
+                f"asset_type_mismatch: {asset.asset_id} is {asset.asset_type or 'unknown'}, but this "
                 f"{product} input needs {expected_type}."
             )
         try:

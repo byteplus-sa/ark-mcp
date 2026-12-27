@@ -99,8 +99,9 @@ references/{media_type}/{uuid4}
 
 - `media_type` — `image`, `audio`, or `video`
 - `uuid4` — a random UUIDv4, preventing collisions and path traversal
-- `key_prefix` — the caller may optionally override `references` with an
-  alphanumeric + `-_/` prefix, validated by an allowlist
+- `key_prefix` — start with an ASCII letter or digit. Use ASCII letters,
+  digits, `-` and `_`, with `/` between nonempty segments. The same rules
+  apply when reusing a key with `media_presign` or `ark_asset_create`.
 
 This prevents path traversal attacks where a malicious key could write
 outside the intended prefix.
@@ -269,7 +270,7 @@ others, so check `failed`; only a request whose total decoded size exceeds
 | **Size limit (Base64)** | Pre-check decoded size without full decode | `check_base64_size()` |
 | **Size limit (file)** | `path.stat().st_size` checked before upload | `tools/media_upload.py` |
 | **Object key** | Server-generated UUID; not user-controlled | `tools/media_upload.py` |
-| **key_prefix** | Alphanumeric + `-_/` only | `_validate_key_prefix()` |
+| **key_prefix** | ASCII letter or digit first, no empty path segments | `validate_object_key()` |
 | **file_path** | Restricted to `stdio` transport only | `tools/media_upload.py` |
 
 Allowed MIME types:

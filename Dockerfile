@@ -11,6 +11,8 @@ WORKDIR /app
 
 COPY pyproject.toml uv.lock README.md ./
 COPY src/ src/
+# Optional public package index for isolated builds. Never pass credentials here.
+ARG UV_DEFAULT_INDEX
 RUN uv sync --locked --no-dev --no-editable
 
 FROM python:3.12.13-slim AS runtime

@@ -125,13 +125,18 @@ class ModelArkFilesService:
     async def retrieve(self, file_id: str) -> ModelArkFile:
         """Return the current file object."""
         response = await self._send("retrieve_file", self._gateway.get(f"/files/{file_id}"))
-        return await self._parse_file(response, "retrieve_file")
+        return await self._parse_file(response, "retrieve_file", expected_id=file_id)
 
-    async def _parse_file(self, response: httpx.Response, operation: str) -> ModelArkFile:
+    async def _parse_file(
+        self, response: httpx.Response, operation: str, *, expected_id: str | None = None
+    ) -> ModelArkFile:
         body: Any = None
         try:
             body = response.json()
-            return ModelArkFile.model_validate(body)
+            file = ModelArkFile.model_validate(body)
+            if expected_id is not None and file.id != expected_id:
+                raise ValueError("Unexpected file ID.")
+            return file
         except ValueError:
             if operation == "upload_file":
                 try:
@@ -189,10 +194,12 @@ class ModelArkFilesService:
         """Delete a file. Never raises: a leftover file still expires on its own."""
         try:
             response = await self._gateway.delete(f"/files/{file_id}")
-        except httpx.HTTPError as exc:
+        except Exception as exc:
+            # A closed client can also raise RuntimeError. Cleanup must never
+            # mask a completed answer or the original provider failure.
             log_warning("modelark_file_delete_failed", file_id=file_id, error=type(exc).__name__)
             return False
-        if response.status_code >= 400:
+        if not response.is_success:
             log_warning(
                 "modelark_file_delete_failed", file_id=file_id, http_status=response.status_code
             )
@@ -209,14 +216,9 @@ class ModelArkFilesService:
         except httpx.ConnectError as exc:
             raise ModelArkGateway.normalize_connection_error(operation, exc) from exc
         except httpx.TransportError as exc:
-            error = ModelArkGateway.normalize_transport_error(operation, exc)
             if operation == "upload_file":
-                error = ProviderError(
-                    error.error.model_copy(
-                        update={"ambiguous_completion": True, "retryable": False}
-                    )
-                )
-            raise error from exc
+                raise ModelArkGateway.ambiguous_transport_error(operation, exc) from exc
+            raise ModelArkGateway.normalize_transport_error(operation, exc) from exc
         if response.status_code >= 400:
             raise ModelArkGateway.normalize_error(response, operation)
         return response

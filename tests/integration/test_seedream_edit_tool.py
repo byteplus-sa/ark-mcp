@@ -76,7 +76,6 @@ class TestSeedreamEditImageTool:
         self,
         test_env: None,
         fake_ctx: FakeContext,
-        temp_store: Any,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         _patch_seedream_service(
@@ -88,17 +87,14 @@ class TestSeedreamEditImageTool:
             },
         )
 
-        with (
-            patch("ark_mcp.artifacts.registry.get_artifact_store", return_value=temp_store),
-            patch(
-                "ark_mcp.security.safe_downloader.SafeDownloader.download",
-                new=AsyncMock(
-                    return_value=DownloadedMedia(
-                        body=b"fake-png-data",
-                        content_type="image/png",
-                        final_url="https://tos-ap-southeast.bytepluses.com/edited.png",
-                    )
-                ),
+        with patch(
+            "ark_mcp.security.safe_downloader.SafeDownloader.download",
+            new=AsyncMock(
+                return_value=DownloadedMedia(
+                    body=b"fake-png-data",
+                    content_type="image/png",
+                    final_url="https://tos-ap-southeast.bytepluses.com/edited.png",
+                )
             ),
         ):
             result = await seedream_generate_image(
@@ -132,15 +128,14 @@ class TestSeedreamEditImageTool:
             {"created": 1721400000, "data": [{"b64_json": img_b64}]},
         )
 
-        with patch("ark_mcp.artifacts.registry.get_artifact_store", return_value=temp_store):
-            result = await seedream_generate_image(
-                SeedreamGenerateInput(
-                    prompt="Replace with a garden.",
-                    images=[_ref_image()],
-                    bbox={"x1": 120, "y1": 180, "x2": 640, "y2": 760},
-                ),
-                fake_ctx,
-            )
+        result = await seedream_generate_image(
+            SeedreamGenerateInput(
+                prompt="Replace with a garden.",
+                images=[_ref_image()],
+                bbox={"x1": 120, "y1": 180, "x2": 640, "y2": 760},
+            ),
+            fake_ctx,
+        )
 
         assert len(result.artifacts) == 1
         stored = await temp_store.get(result.artifacts[0].id)
@@ -160,16 +155,15 @@ class TestSeedreamEditImageTool:
             },
         )
 
-        with patch("ark_mcp.artifacts.registry.get_artifact_store"):
-            result = await seedream_generate_image(
-                SeedreamGenerateInput(
-                    prompt="edit",
-                    images=[_ref_image()],
-                    point=EditCoordinate(x=500, y=500),
-                    persist=False,
-                ),
-                fake_ctx,
-            )
+        result = await seedream_generate_image(
+            SeedreamGenerateInput(
+                prompt="edit",
+                images=[_ref_image()],
+                point=EditCoordinate(x=500, y=500),
+                persist=False,
+            ),
+            fake_ctx,
+        )
 
         assert result.artifacts[0].id == "provider-url"
         assert result.artifacts[0].uri == "https://tos-ap-southeast.bytepluses.com/edited.png"

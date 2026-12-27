@@ -11,14 +11,13 @@ module:
 - writes create parents one level at a time, re-checking containment, open
   the final directory with ``O_NOFOLLOW``, and publish atomically through
   ``dir_fd``: exclusively (``link``) unless ``overwrite`` is set;
-- a destination that already holds identical bytes (same SHA-256) is a
+- a destination that already holds identical bytes is a
   success, so repeated polls and re-exports stay idempotent.
 """
 
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import os
 import secrets
 import stat
@@ -251,15 +250,14 @@ def _existing_output_matches(
         if opened.st_size != len(data):
             return False
 
-        remaining = len(data)
-        digest = hashlib.sha256()
-        while remaining:
-            chunk = os.read(fd, min(_COMPARE_CHUNK_BYTES, remaining))
-            if not chunk:
+        # Compare the exact bytes without copying slices or reading past a mismatch.
+        offset = 0
+        while offset < len(data):
+            chunk = os.read(fd, min(_COMPARE_CHUNK_BYTES, len(data) - offset))
+            if not chunk or not data.startswith(chunk, offset):
                 return False
-            digest.update(chunk)
-            remaining -= len(chunk)
-        return not os.read(fd, 1) and digest.digest() == hashlib.sha256(data).digest()
+            offset += len(chunk)
+        return not os.read(fd, 1)
     finally:
         os.close(fd)
 

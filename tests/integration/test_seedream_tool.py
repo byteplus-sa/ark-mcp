@@ -43,7 +43,6 @@ class TestSeedreamGenerateImageTool:
         self,
         test_env: None,
         fake_ctx: FakeContext,
-        temp_store: Any,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         _patch_seedream_service(
@@ -56,17 +55,14 @@ class TestSeedreamGenerateImageTool:
         )
 
         # Mock the HTTP download for copy_from_trusted_url.
-        with (
-            patch("ark_mcp.artifacts.registry.get_artifact_store", return_value=temp_store),
-            patch(
-                "ark_mcp.security.safe_downloader.SafeDownloader.download",
-                new=AsyncMock(
-                    return_value=DownloadedMedia(
-                        body=b"fake-png-data",
-                        content_type="image/png",
-                        final_url="https://tos-ap-southeast.bytepluses.com/out.png",
-                    )
-                ),
+        with patch(
+            "ark_mcp.security.safe_downloader.SafeDownloader.download",
+            new=AsyncMock(
+                return_value=DownloadedMedia(
+                    body=b"fake-png-data",
+                    content_type="image/png",
+                    final_url="https://tos-ap-southeast.bytepluses.com/out.png",
+                )
             ),
         ):
             result = await seedream_generate_image(
@@ -95,10 +91,7 @@ class TestSeedreamGenerateImageTool:
             {"created": 1721400000, "data": [{"b64_json": img_b64}]},
         )
 
-        with patch("ark_mcp.artifacts.registry.get_artifact_store", return_value=temp_store):
-            result = await seedream_generate_image(
-                SeedreamGenerateInput(prompt="test image"), fake_ctx
-            )
+        result = await seedream_generate_image(SeedreamGenerateInput(prompt="test image"), fake_ctx)
 
         assert len(result.artifacts) == 1
         assert result.artifacts[0].uri.startswith("seed-media://artifacts/")
@@ -111,7 +104,6 @@ class TestSeedreamGenerateImageTool:
         self,
         test_env: None,
         fake_ctx: FakeContext,
-        temp_store: Any,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         import base64
@@ -141,10 +133,9 @@ class TestSeedreamGenerateImageTool:
             },
         )
 
-        with patch("ark_mcp.artifacts.registry.get_artifact_store"):
-            result = await seedream_generate_image(
-                SeedreamGenerateInput(prompt="test", persist=False), fake_ctx
-            )
+        result = await seedream_generate_image(
+            SeedreamGenerateInput(prompt="test", persist=False), fake_ctx
+        )
 
         assert result.artifacts[0].id == "provider-url"
         assert result.artifacts[0].uri == "https://tos-ap-southeast.bytepluses.com/img.png"
@@ -330,7 +321,8 @@ class TestSeedreamUnifiedModes:
         assert all(
             request["image"] == "https://cdn.example.com" for request in result.preview.requests
         )
-        assert result.preview.estimated_cost_usd == 0.09
+        # Three Pro requests at the default 2K tier, each with a free first reference.
+        assert result.preview.estimated_cost_usd == 0.27
         generate.assert_not_awaited()
 
     async def test_max_images_and_variations_are_exclusive(self) -> None:

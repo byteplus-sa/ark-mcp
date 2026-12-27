@@ -42,8 +42,18 @@ BYTEPLUS_CV_API_KEY=
 ```
 
 Omit unneeded fields. ModelArk covers image/video and understanding;
-Seed Speech covers generation and transcription. Vision AI uses its own key.
-OmniHuman also needs an explicitly requested `BYTEPLUS_OMNIHUMAN_ENABLED=true`.
+Seed Speech covers generation and transcription. Only enable
+`BYTEPLUS_OMNIHUMAN_ENABLED=true` when OmniHuman is requested.
+
+For bearer mode, use `BYTEPLUS_CV_API_KEY` as shown. For signed mode, first
+check that the installed release supports [signed OmniHuman requests](https://docs.byteplus.com/docs/en/byteplus-vision/omnihuman-2-0-video-generation.md).
+Omit the bearer field and prepare blank `BYTEPLUS_CV_ACCESS_KEY` and
+`BYTEPLUS_CV_SECRET_KEY` fields. Include `BYTEPLUS_CV_SESSION_TOKEN` for
+temporary credentials. Keep Vision AI credentials separate from ModelArk
+and infrastructure credentials. Never mix modes or switch after a failed
+submission. The guided Terraform and Secret Manager workflows support
+Vision AI bearer keys only.
+
 Derive any additional storage or asset
 credential names from the selected release's `.env.example` and docs.
 Never enable Premium, asset deletion, or AK/SK-backed services just because

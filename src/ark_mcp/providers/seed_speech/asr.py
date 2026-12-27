@@ -9,11 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import time
 from typing import Any
 from uuid import uuid4
 
 import httpx
+from pydantic import TypeAdapter
 
 from ark_mcp.domain.errors import NormalizedProviderError, ProviderError
 from ark_mcp.domain.transcription import (
@@ -24,7 +24,11 @@ from ark_mcp.domain.transcription import (
 from ark_mcp.observability.logger import debug as log_debug
 from ark_mcp.observability.logger import info as log_info
 from ark_mcp.observability.logger import warning as log_warning
+from ark_mcp.providers.audio_usage import DurationMs
+from ark_mcp.providers.retry import call_with_retry
 from ark_mcp.providers.seed_speech.asr_http import SeedSpeechAsrHttpGateway
+
+_DURATION_MS = TypeAdapter(DurationMs)
 
 
 class SeedSpeechAsrService:
@@ -86,43 +90,68 @@ class SeedSpeechAsrService:
             has_url=audio_url is not None,
         )
 
-        try:
-            await self._submit(
-                gateway,
-                audio_data=audio_data,
-                audio_url=audio_url,
-                audio_format=audio_format,
-                language=language,
-                enable_punc=enable_punc,
-                enable_itn=enable_itn,
-                request_id=task_id,
-            )
-        except ProviderError:
-            await self._safe_close(gateway)
-            raise
-
-        delay = poll_interval
-        deadline = time.monotonic() + poll_max
         sequence = 0
 
-        while time.monotonic() < deadline:
-            await asyncio.sleep(delay)
-            try:
-                response = await self._query(gateway, task_id=task_id, sequence=sequence)
-            except ProviderError:
-                await self._safe_close(gateway)
-                raise
+        async def query() -> dict[str, Any] | None:
+            # Increment even on a failed poll. Retrying must never resubmit audio.
+            nonlocal sequence
+            current = sequence
             sequence += 1
-            if response is not None:
-                log_info(
-                    "asr_transcribe_complete",
-                    task_id=task_id,
-                    polls=sequence,
-                )
-                return self._map_result(response), None
-            log_debug("asr_poll_pending", task_id=task_id, poll=sequence)
-            delay = min(delay * 2, 10.0)
+            try:
+                return await gateway.query(task_id=task_id, sequence=current)
+            except httpx.TimeoutException:
+                raise SeedSpeechAsrHttpGateway.normalize_timeout(
+                    "query_asr", side_effect=False
+                ) from None
+            except httpx.ConnectError as exc:
+                raise SeedSpeechAsrHttpGateway.normalize_connection_error("query_asr", exc) from exc
+            except httpx.TransportError as exc:
+                raise SeedSpeechAsrHttpGateway.normalize_transport_error("query_asr", exc) from exc
 
+        try:
+            await call_with_retry(
+                lambda: self._submit(
+                    gateway,
+                    audio_data=audio_data,
+                    audio_url=audio_url,
+                    audio_format=audio_format,
+                    language=language,
+                    enable_punc=enable_punc,
+                    enable_itn=enable_itn,
+                    request_id=task_id,
+                )
+            )
+            delay = poll_interval
+            async with asyncio.timeout(poll_max):
+                while True:
+                    await asyncio.sleep(delay)
+                    response = await call_with_retry(query)
+                    if response is not None:
+                        log_info("asr_transcribe_complete", task_id=task_id, polls=sequence)
+                        try:
+                            return self._map_result(response), None
+                        except (AttributeError, TypeError, ValueError, OverflowError):
+                            raise ProviderError(
+                                NormalizedProviderError(
+                                    provider="seed-speech",
+                                    operation="query_asr",
+                                    code="INVALID_RESPONSE",
+                                    message="ASR returned an invalid transcript.",
+                                    request_id=task_id,
+                                    retryable=False,
+                                    ambiguous_completion=False,
+                                )
+                            ) from None
+                    log_debug("asr_poll_pending", task_id=task_id, poll=sequence)
+                    delay = min(delay * 2, 10.0)
+        except TimeoutError:
+            # The polling deadline includes backoff and any in-flight query.
+            pass
+        except (ProviderError, asyncio.CancelledError):
+            await self.close()
+            raise
+
+        await self.close()
         log_warning("asr_transcribe_timeout", task_id=task_id, polls=sequence, poll_max=poll_max)
         raise ProviderError(
             NormalizedProviderError(
@@ -143,16 +172,11 @@ class SeedSpeechAsrService:
         result = response.get("result", {})
         text = result.get("text", "")
         audio_info = response.get("audio_info", {})
-        duration_ms = audio_info.get("duration")
+        duration_ms = audio_info.get("duration") if isinstance(audio_info, dict) else None
         if duration_ms is None:
             additions = result.get("additions", {})
             if isinstance(additions, dict):
                 duration_ms = additions.get("duration")
-        if duration_ms is not None:
-            try:
-                duration_ms = int(duration_ms)
-            except (TypeError, ValueError):
-                duration_ms = None
         utterances = []
         for u in result.get("utterances", []):
             words = [
@@ -172,7 +196,9 @@ class SeedSpeechAsrService:
                     words=words,
                 )
             )
-        return TranscriptionResult(text=text, utterances=utterances, duration_ms=duration_ms)
+        return TranscriptionResult(
+            text=text, utterances=utterances, duration_ms=_DURATION_MS.validate_python(duration_ms)
+        )
 
     async def _submit(
         self,
@@ -187,31 +213,9 @@ class SeedSpeechAsrService:
         except httpx.ConnectError as exc:
             raise SeedSpeechAsrHttpGateway.normalize_connection_error("submit_asr", exc) from exc
         except httpx.TransportError as exc:
-            raise SeedSpeechAsrHttpGateway.normalize_transport_error("submit_asr", exc) from exc
-
-    async def _query(
-        self,
-        gateway: SeedSpeechAsrHttpGateway,
-        *,
-        task_id: str,
-        sequence: int,
-    ) -> dict[str, Any] | None:
-        """Query with transport error normalization."""
-        try:
-            return await gateway.query(task_id=task_id, sequence=sequence)
-        except httpx.TimeoutException:
-            raise SeedSpeechAsrHttpGateway.normalize_timeout(
-                "query_asr", side_effect=False
-            ) from None
-        except httpx.ConnectError as exc:
-            raise SeedSpeechAsrHttpGateway.normalize_connection_error("query_asr", exc) from exc
-        except httpx.TransportError as exc:
-            raise SeedSpeechAsrHttpGateway.normalize_transport_error("query_asr", exc) from exc
-
-    async def _safe_close(self, gateway: SeedSpeechAsrHttpGateway) -> None:
-        """Close the gateway if this service created it internally."""
-        if self._owns_gateway:
-            await gateway.close()
+            raise SeedSpeechAsrHttpGateway.normalize_transport_error(
+                "submit_asr", exc, side_effect=True
+            ) from exc
 
     async def close(self) -> None:
         """Close the gateway if it was created internally (not injected)."""

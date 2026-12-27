@@ -1,9 +1,8 @@
 """Write persisted artifacts to caller-chosen local paths.
 
 Shared by ``seed_media_export_artifact`` and the ``output_path`` /
-``output_dir`` options on generation and task-retrieval tools. Bytes come
-from the local store file when the backend keeps one, otherwise from
-``ArtifactStore.get`` (object storage). Inline-fallback artifacts are written
+``output_dir`` options on generation and task-retrieval tools. Both storage
+backends provide bytes through ``ArtifactStore.get``. Inline fallbacks are written
 from their ``fallback_data``; provider-URL artifacts cannot be written
 locally and get an ``export_error`` instead.
 """
@@ -12,10 +11,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ark_mcp.artifacts.filesystem_store import _mime_to_ext
+from ark_mcp.artifacts._base import _mime_to_ext
+from ark_mcp.domain.errors import ProviderError
 from ark_mcp.observability.logger import warning as log_warning
 from ark_mcp.security.output_paths import (
     OutputPathError,
@@ -28,6 +27,7 @@ from ark_mcp.security.output_paths import (
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from pathlib import Path
 
     from fastmcp import Context
 
@@ -48,6 +48,14 @@ class LocalExportTarget:
         self.roots = roots
         self.is_dir = is_dir
         self.overwrite = overwrite
+
+    def suffix_for(self, ref: ArtifactRef, position: int, label: str) -> str:
+        """Distinguish siblings even when several share a synthetic fallback ID."""
+        if position == 0:
+            return ""
+        if self.is_dir:
+            return f"-{position + 1}" if ref.id == _INLINE_FALLBACK_ID else ""
+        return f"-{label}"
 
     def destination_for(self, ref: ArtifactRef, *, suffix: str = "") -> Path:
         """Return the file path for ``ref`` (``suffix`` distinguishes siblings)."""
@@ -96,12 +104,8 @@ async def prepare_local_export(
 
 
 async def artifact_bytes(store: ArtifactStore, ref: ArtifactRef, auth: AuthContext | None) -> bytes:
-    """Read a persisted artifact's bytes from the local file or the store."""
-    location = await store.locate(ref.id, auth=auth)
-    if location.path is not None:
-        return await asyncio.to_thread(Path(location.path).read_bytes)
-    stored = await store.get(ref.id, auth=auth)
-    return stored.data
+    """Read through the store, which verifies ownership and locates the data once."""
+    return (await store.get(ref.id, auth=auth)).data
 
 
 async def write_artifact(
@@ -122,7 +126,7 @@ async def write_artifact(
     if ref.id == _INLINE_FALLBACK_ID:
         if not ref.fallback_data:
             raise OutputPathError("Inline fallback output has no data to write.")
-        data = base64.b64decode(ref.fallback_data)
+        data = base64.b64decode(ref.fallback_data, validate=True)
     else:
         data = await artifact_bytes(store, ref, auth)
     return await asyncio.to_thread(write_output_file, dest, data, roots=roots, overwrite=overwrite)
@@ -164,9 +168,10 @@ async def _export_one(
             overwrite=target.overwrite,
             auth=auth,
         )
-    except (OutputPathError, OSError, FileNotFoundError, PermissionError) as exc:
+    except (OSError, ValueError, ProviderError) as exc:
         log_warning("artifact_local_export_failed", artifact_id=ref.id, error=type(exc).__name__)
-        return ref.model_copy(update={"local_path": None, "export_error": str(exc)})
+        message = str(exc) if isinstance(exc, OutputPathError) else "Could not export artifact."
+        return ref.model_copy(update={"local_path": None, "export_error": message})
     return ref.model_copy(update={"local_path": str(outcome.path), "export_error": None})
 
 
@@ -182,6 +187,6 @@ async def export_refs(
         return list(refs)
     exported: list[ArtifactRef] = []
     for index, ref in enumerate(refs):
-        suffix = "" if index == 0 or target.is_dir else f"-{index + 1}"
+        suffix = target.suffix_for(ref, index, str(index + 1))
         exported.append(await _export_one(store, ref, target, auth=auth, suffix=suffix))
     return exported

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from decimal import localcontext
 from unittest.mock import patch
 
 import pytest
@@ -13,9 +14,11 @@ from ark_mcp.tools._cost import (
     COST_PER_VIDEO_TASK,
     COST_PER_VIDEO_TASK_2_5,
     DEFAULT_MAX_CONCURRENT,
+    asr_cost,
     estimate_cost,
     log_cost_estimate,
     register_video_cost_override,
+    seed_audio_cost,
 )
 
 
@@ -81,6 +84,26 @@ class TestEstimateCostAudio:
     def test_audio_large_duration(self) -> None:
         cost = estimate_cost(product="audio", variations=1, duration_seconds=3600.0)
         assert cost == round(3600 * COST_PER_AUDIO_SECOND, 2)
+
+
+@pytest.mark.parametrize("product,seconds,amount", [("audio", 50, 0.16), ("stt", 25, 0.02)])
+def test_duration_admission_rounds_decimal_cent_ties(
+    product: str, seconds: int, amount: float
+) -> None:
+    assert estimate_cost(product=product, variations=1, duration_seconds=seconds) == amount
+
+
+def test_duration_settlement_matches_exact_ratios_independent_of_decimal_settings() -> None:
+    # Include every rounding residue for ASR (1/30 micro-dollar per ms) and
+    # generated audio (rate in cents per minute / 6 micro-dollars per ms).
+    for precision in (6, 28):
+        with localcontext(prec=precision):
+            for ms in (*range(1, 61), 59_999, 60_000, 60_001, 359_999):
+                for cents in (5, 15, 60, 90):
+                    expected = ((ms * cents + 5) // 6) / 1_000_000
+                    assert seed_audio_cost(ms / 1000, rate_per_minute=cents / 100) == expected
+            for ms in (*range(1, 61), 17_999_932):
+                assert asr_cost(ms) == ((ms + 29) // 30) / 1_000_000
 
 
 class TestEstimateCostVideo:

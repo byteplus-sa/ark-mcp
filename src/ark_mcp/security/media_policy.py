@@ -117,10 +117,14 @@ def check_base64_size(data: str, max_bytes: int, *, label: str = "media") -> int
     Returns the estimated decoded size in bytes.
     Raises MediaValidationError if the decoded size exceeds max_bytes.
     """
-    # Estimate: Base64 encodes 3 bytes as 4 chars.
-    # Remove padding for accurate estimation.
-    stripped = data.rstrip("=")
-    estimated = (len(stripped) * 3) // 4
+    # Don't copy megabytes of encoded media to strip one or two padding
+    # characters. Preserve the estimate for noncanonical input too.
+    length = len(data)
+    if data.endswith("="):
+        length -= 2 if data.endswith("==") else 1
+        if data.endswith("==="):
+            length = len(data.rstrip("="))
+    estimated = length * 3 // 4
     if estimated > max_bytes:
         raise MediaValidationError(
             f"{label} decoded size ({estimated} bytes) exceeds limit ({max_bytes} bytes)."
@@ -161,7 +165,7 @@ def _parse_wav_duration(raw: bytes) -> float | None:
         chunk_size = struct.unpack_from("<I", raw, offset + 4)[0]
         offset += 8
 
-        if chunk_id == b"fmt " and offset + 16 <= len(raw):
+        if chunk_id == b"fmt " and chunk_size >= 16 and offset + 16 <= len(raw):
             byte_rate = struct.unpack_from("<I", raw, offset + 8)[0]
         elif chunk_id == b"data":
             data_size = chunk_size
@@ -196,12 +200,7 @@ def check_audio_duration_from_base64(
     Raises :class:`MediaValidationError` if the duration exceeds
     ``max_seconds``.
     """
-    try:
-        raw = base64.b64decode(data, validate=True)
-    except Exception as exc:
-        raise MediaValidationError(f"Invalid Base64 data for {label}: {exc}") from exc
-
-    duration = _parse_wav_duration(raw)
+    duration = _parse_wav_duration(decode_base64_safely(data, None, label=label))
     if duration is not None and duration > max_seconds:
         raise MediaValidationError(
             f"{label} duration ({duration:.1f}s) exceeds limit ({max_seconds}s)."

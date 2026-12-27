@@ -140,12 +140,17 @@ def instrument_tool_execution[**Parameters, ReturnValue](
 class MetricsMiddleware(Middleware):
     """Measure MCP tool calls without tenant, model, URL, or request labels."""
 
+    def __init__(self, *, tool_names: frozenset[str] | None = None) -> None:
+        self._tool_names = tool_names
+
     async def on_call_tool(
         self,
         context: MiddlewareContext[mt.CallToolRequestParams],
         call_next: CallNext[mt.CallToolRequestParams, ToolResult],
     ) -> ToolResult:
         tool_name = context.message.name
+        if self._tool_names is not None and tool_name not in self._tool_names:
+            tool_name = "unknown"
         started = perf_counter()
         accepted = False
         native_submission = _is_native_background_submission(context)

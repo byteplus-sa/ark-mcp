@@ -4,7 +4,6 @@ import asyncio
 import base64
 import hashlib
 import json
-from io import BytesIO
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
@@ -13,7 +12,6 @@ import pytest
 import respx
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
-from PIL import Image
 
 from ark_mcp.config.env import get_settings
 from ark_mcp.config.model_capabilities import refresh_capability_registry
@@ -27,18 +25,15 @@ from ark_mcp.tools.seedream_generate_image import (
     seedream_generate_image,
 )
 from tests.fixtures.fake_context import FakeContext
+from tests.fixtures.images import solid_image
 from tests.integration.test_seedream55 import _image_job
 
 ARK_BASE = "https://ark.test.example.com/api/v3"
 
 
 def image_bytes(*, transparent: bool = False, image_format: str = "PNG") -> bytes:
-    output = BytesIO()
-    mode = "RGBA" if transparent else "RGB"
     color = (255, 0, 0, 0) if transparent else (255, 0, 0)
-    with Image.new(mode, (960, 960), color) as image:
-        image.save(output, format=image_format)
-    return output.getvalue()
+    return solid_image((960, 960), color).write_to_buffer(f".{image_format.lower()}")
 
 
 @pytest.mark.parametrize("dry_run", [False, True])

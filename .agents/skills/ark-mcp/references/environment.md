@@ -74,7 +74,8 @@ its task and MCP SDK dependencies.
   `config status`, `config plan`, approved `config apply`, and unsubmitted
   `config discard`. The protected reference binds Johor KMS region, account,
   project, name and exact version UUID. The bundle supports ModelArk, Seed Speech
-  and Vision AI product keys, and missing entries disable products. If a bundle
+  and Vision AI product keys, and missing entries disable products. The guided
+  deployment and Secret Manager accept only the Vision AI bearer key. If a bundle
   has a retired field, pin a new version containing only the supported fields
   before deployment or configuration planning. Never retrieve real secret values
   through an agent merely to inspect configuration. Status is local and redacted.
@@ -104,7 +105,7 @@ entitlement or shared-key permission.
 | (always) | `ark_list_models`, `ark_job_*`, `seed_media_get_artifact`, `seed_media_export_artifact`, `seed_media_persist_url`, `seed-health://status` |
 | `BYTEPLUS_MODELARK_API_KEY` | `seedream_generate_image`, `seedance_create_task`, `gen_task_get` / `gen_task_list` / `gen_task_cancel_or_delete`, `seed_understand`, `seed_audio_understand`, Seed Audio 1.5 on `seed_audio_generate` |
 | `BYTEPLUS_SEED_SPEECH_API_KEY` | Seed Audio 1.0 on `seed_audio_generate`, `seed_tts_generate`, `speech_to_text` |
-| `BYTEPLUS_OMNIHUMAN_ENABLED=true` + `BYTEPLUS_CV_API_KEY` | `omnihuman_create_task`, `omnihuman_get_task`, `omnihuman_cancel_task`. Separate Vision AI Bearer key; default off. Overrides: `BYTEPLUS_CV_BASE_URL`, `BYTEPLUS_OMNIHUMAN_REQ_KEY` |
+| `BYTEPLUS_OMNIHUMAN_ENABLED=true` with either `BYTEPLUS_CV_API_KEY` or both `BYTEPLUS_CV_ACCESS_KEY` and `BYTEPLUS_CV_SECRET_KEY` | `omnihuman_create_task`, `omnihuman_get_task`, `omnihuman_cancel_task`. Default off. Include `BYTEPLUS_CV_SESSION_TOKEN` for temporary signing credentials. |
 | `BYTEPLUS_MODELARK_ACCESS_KEY` + `BYTEPLUS_MODELARK_SECRET_KEY` | `ark_asset_group_ensure`, `ark_asset_group_list`, `ark_asset_create`, `ark_asset_list`, `ark_asset_update`, `ark_asset_verification_start`, `ark_asset_verification_result` (plus `BYTEPLUS_MODELARK_SESSION_TOKEN` for STS `AKTP...` keys) |
 | `BYTEPLUS_MODELARK_ASSETS_ALLOW_DELETE=true` + AK/SK | Additionally registers the irreversible `ark_asset_delete` (default off) |
 | `BYTEPLUS_MODELARK_MODERATION_ENABLED=true` + AK/SK | `ark_moderation_get`, foreground-only account-wide trusted stdio/local-mode loopback lookup (default off; STS also needs session token) |
@@ -113,6 +114,10 @@ entitlement or shared-key permission.
 
 Gotchas that follow from the gates:
 
+- **OmniHuman uses dedicated Vision AI credentials.** Mixed bearer and signing
+  fields or a partial signing pair fail startup. `BYTEPLUS_CV_BASE_URL` is
+  bearer-only. Signed calls use `cv.byteplusapi.com` in `ap-singapore-1`.
+  Both use `BYTEPLUS_OMNIHUMAN_REQ_KEY`. Keep ModelArk and deployment keys separate.
 - **Seed TTS adds no environment variable:** it reuses
   `BYTEPLUS_SEED_AUDIO_BASE_URL` and the Seed Speech key. Literal model
   `dola-seed-tts-3.0` appears under `kind="audio"` with `tts` limits and
@@ -127,14 +132,17 @@ Gotchas that follow from the gates:
   works when `ark_asset_delete` is registered.
 - **`BYTEPLUS_MODELARK_ASSET_REFERENCE_MODE`** (`off` default, `resolve`):
   Seedream and Seed Audio 1.0 reject `asset://` references; `resolve` swaps in the
-  asset's temporary URL (experimental, needs AK/SK).
+  asset's temporary URL (experimental, needs AK/SK). Seed Audio 1.5 always
+  rejects these references.
 - **`BYTEPLUS_MODELARK_ASSET_CREATE_QPM`** (default `3`) is a client-side
   `CreateAsset` pacing limit; match your tier: 3 Entry, 120 Advanced, 300 Premium.
 - **Cached account pricing** also uses ModelArk AK/SK. Refresh runs in the
   background every `BYTEPLUS_MODELARK_PRICING_REFRESH_SECONDS` (86400 by
   default; `0` disables, positive values have a 60-second minimum).
-  Discovery reads the cache only. Image and understanding estimates use
-  recognized fresh rates, otherwise built-in rates. Configuring these keys
+  Discovery reads the cache only. Image, understanding and supported
+  [Seedance estimates](tool-reference.md#video-pricing) use recognized
+  fresh rates, otherwise built-in rates. Seed Audio 1.5 uses the matching
+  per-minute rate at submission to settle valid usage. Configuring these keys
   also registers asset tools, but the fixed shared-key scopes exclude them.
 - **Moderation entitlement is separate:** Advanced Creation Rights, whitelist
   activation and IAM `GetModerationResult` are required. For an isolated lookup,
@@ -237,7 +245,7 @@ granted to shared HTTP. Loopback access requires `MCP_AUTH_MODE=local`.
 |---|---|---|
 | Artifact store | Durable media, metadata, ownership, TTL cleanup; a billed output is never dropped because storage failed | `ARTIFACT_BACKEND` (`filesystem` default, or `object_storage`), `ARTIFACT_DIR` (`~/.ark-mcp/artifacts`), `ARTIFACT_TTL_SECONDS` (7 days), `ARTIFACT_SWEEP_INTERVAL_SECONDS` |
 | Ownership / budget / cache state | SQLite, single instance; task ID to principal mapping enforced for Seedance | `STATE_BACKEND=sqlite`, `STATE_PRUNE_MAX_AGE_DAYS` (30; minimum 14 for authenticated HTTP with regular 2.5 enabled), `PERSISTENCE_CACHE_MAX_SIZE` / `_TTL_SECONDS` |
-| Budget ledger | Per-principal UTC daily spend estimate, shared by the whole team on hosted HTTP; a call that would exceed the limit is rejected before it reaches the provider | `DAILY_BUDGET_USD` (`0` records without blocking) |
+| Budget ledger | Per-principal UTC daily spend estimate, shared by the whole team on hosted HTTP. A call that would exceed the limit is rejected before it reaches the provider | `DAILY_BUDGET_USD` (finite nonnegative number, `0` records without blocking) |
 | Provider limiters | Per-provider concurrency; one shared-team principal semaphore on authenticated HTTP (local mode skips the principal semaphore; moderation also has a dedicated quota guard) | `PROVIDER_MAX_CONCURRENCY` (5), `PRINCIPAL_MAX_CONCURRENCY` (3) |
 | Moderation quota | Ten admitted lookups per rolling minute per runtime, shared across callers/ID types; exhaustion returns `LOCAL_RATE_LIMITED` with no provider call; in-memory, not distributed | Fixed bound; independent of HTTP RPM and concurrency settings |
 | Safe downloader | SSRF-safe provider-output downloads with IP pinning and redirect validation; retries timeouts, network errors, 408/429/5xx with 1s, 2s, 4s backoff; never retries policy failures | `ARTIFACT_DOWNLOAD_TIMEOUT_SECONDS` (120), `ARTIFACT_DOWNLOAD_MAX_ATTEMPTS` (3) |
@@ -294,7 +302,7 @@ flowchart LR
     Server --> Domain[Domain layer<br/>validation, budget, ownership, artifacts]
     Domain --> MA[ModelArk<br/>Bearer key]
     Domain --> SS[Seed Speech<br/>X-Api-Key]
-    Domain -.-> CV[Vision AI<br/>OmniHuman, Bearer CV key]
+    Domain -.-> CV["Vision AI<br/>OmniHuman, bearer or signed"]
     Domain -.-> OA[ModelArk OpenAPI<br/>AK/SK V4 signing]
     Domain --> Store[(Artifact store<br/>+ SQLite state)]
 ```
@@ -303,7 +311,7 @@ flowchart LR
 |---|---|---|
 | ModelArk data plane | `Authorization: Bearer <BYTEPLUS_MODELARK_API_KEY>` | Seedream, Seedance, Seed Audio 1.5 and multimodal understanding |
 | Seed Speech | `X-Api-Key: <BYTEPLUS_SEED_SPEECH_API_KEY>` | Seed Audio 1.0, Seed TTS 3.0 and Speech-to-Text |
-| Vision AI (optional) | `Authorization: Bearer <BYTEPLUS_CV_API_KEY>` | OmniHuman 2.0 |
+| Vision AI (optional) | Vision AI bearer key or dedicated signed OpenAPI requests | OmniHuman 2.0 |
 | ModelArk OpenAPI (optional) | IAM AK/SK, V4 signatures | Private asset library, opt-in moderation lookup and cached pricing |
 
 Inputs are validated against a model-capability registry before quota is spent

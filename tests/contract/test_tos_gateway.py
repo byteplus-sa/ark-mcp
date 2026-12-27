@@ -8,9 +8,12 @@ the correct arguments, and that SDK exceptions are normalized to
 
 from __future__ import annotations
 
+import secrets
 from unittest.mock import MagicMock
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
+import tos
 from tos.exceptions import TosClientError, TosServerError
 
 from ark_mcp.domain.errors import ProviderError
@@ -95,6 +98,37 @@ class TestTosGatewayUpload:
 
         call_args = mock_client.pre_signed_url.call_args
         assert call_args.kwargs["expires"] == 7200
+
+    async def test_real_sdk_returns_a_downloadable_url(self) -> None:
+        """Signing is local. Exercise the installed SDK's response type without a bucket."""
+        client = tos.TosClientV2(
+            ak=secrets.token_hex(),
+            sk=secrets.token_hex(),
+            security_token=secrets.token_hex(),
+            region="ap-southeast-1",
+            endpoint="tos-ap-southeast-1.bytepluses.com",
+        )
+        gateway = TosGateway(client=client, bucket="test-bucket")
+        try:
+            parsed = urlsplit(await gateway.presign_get(key="image/test", expires=90))
+            assert parsed.scheme == "https"
+            assert parsed.hostname == "test-bucket.tos-ap-southeast-1.bytepluses.com"
+            assert parsed.path == "/image/test"
+            query = parse_qs(parsed.query)
+            assert query["X-Tos-Expires"] == ["90"]
+            assert query["X-Tos-Signature"] and query["X-Tos-Security-Token"]
+        finally:
+            await gateway.close()
+
+    @pytest.mark.parametrize("invalid", [None, object(), "http://example.org/test?private=value"])
+    async def test_invalid_presign_output_is_not_returned_or_echoed(
+        self, gateway: TosGateway, mock_client: MagicMock, invalid: object
+    ) -> None:
+        mock_client.pre_signed_url.return_value = invalid
+        with pytest.raises(ProviderError) as exc:
+            await gateway.presign_get(key="image/test")
+        assert not exc.value.retryable
+        assert "private" not in exc.value.message
 
 
 class TestTosGatewayErrorNormalization:

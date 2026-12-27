@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import base64
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 from fastmcp.tools import ToolResult
@@ -67,10 +66,9 @@ class TestSeedAudioGenerateTool:
             },
         )
 
-        with patch("ark_mcp.artifacts.registry.get_artifact_store", return_value=temp_store):
-            result = await seed_audio_generate(
-                SeedAudioGenerateInput(text_prompt="Hello world"), fake_ctx
-            )
+        result = await seed_audio_generate(
+            SeedAudioGenerateInput(text_prompt="Hello world"), fake_ctx
+        )
 
         assert isinstance(result, SeedAudioGenerateOutput)
         assert result.provider == "byteplus-seed-speech"
@@ -91,7 +89,6 @@ class TestSeedAudioGenerateTool:
         self,
         test_env: None,
         fake_ctx: FakeContext,
-        temp_store: Any,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         _patch_audio_service(
@@ -106,10 +103,9 @@ class TestSeedAudioGenerateTool:
             },
         )
 
-        with patch("ark_mcp.artifacts.registry.get_artifact_store", return_value=temp_store):
-            result = await seed_audio_generate(
-                SeedAudioGenerateInput(text_prompt="Hello", persist=True), fake_ctx
-            )
+        result = await seed_audio_generate(
+            SeedAudioGenerateInput(text_prompt="Hello", persist=True), fake_ctx
+        )
 
         # No base64 audio → falls back to provider URL ref.
         assert result.artifact.id == "provider-url"
@@ -119,7 +115,6 @@ class TestSeedAudioGenerateTool:
         self,
         test_env: None,
         fake_ctx: FakeContext,
-        temp_store: Any,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         audio_b64 = base64.b64encode(b"hi").decode()
@@ -128,8 +123,7 @@ class TestSeedAudioGenerateTool:
             {"code": 0, "audio": audio_b64, "duration": 1.0, "original_duration": 1.0},
         )
 
-        with patch("ark_mcp.artifacts.registry.get_artifact_store", return_value=temp_store):
-            await seed_audio_generate(SeedAudioGenerateInput(text_prompt="Hi"), fake_ctx)
+        await seed_audio_generate(SeedAudioGenerateInput(text_prompt="Hi"), fake_ctx)
 
         # Should have reported progress at 10, 30, 50, 80, 100.
         progresses = [p for p, _ in fake_ctx.progress_reports]

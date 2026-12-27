@@ -73,8 +73,11 @@ def test_workspace_creation_preserves_source_and_protects_files(
 def test_private_input_rejects_symlink_fifo_and_wrong_mode(tmp_path: Path) -> None:
     private = tmp_path / "secret"
     private.write_text("synthetic")
-    with pytest.raises(ValueError):
-        read_private(private)
+    # A restrictive process umask may already have created this file as 0600.
+    for unsafe_mode in (0o640, 0o604, 0o644):
+        private.chmod(unsafe_mode)
+        with pytest.raises(ValueError):
+            read_private(private)
     private.chmod(0o600)
     assert read_private(private) == b"synthetic"
     link = tmp_path / "link"

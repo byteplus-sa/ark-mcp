@@ -12,7 +12,8 @@ from ark_mcp.domain.errors import ProviderError
 from ark_mcp.observability.logger import info as log_info
 from ark_mcp.providers.vision_cv.omnihuman import OmniHumanService
 from ark_mcp.providers.vision_cv.schemas import PROMPT_MAX_LENGTH, OmniHumanSubmitRequest
-from ark_mcp.runtime import get_principal, get_runtime
+from ark_mcp.runtime import billed_provider_slot, claim_task, get_principal, get_runtime
+from ark_mcp.tools._catalog import tool_annotations
 from ark_mcp.tools._errors import provider_error_result
 from ark_mcp.tools._omnihuman_shared import (
     MediaRefError,
@@ -21,6 +22,9 @@ from ark_mcp.tools._omnihuman_shared import (
 from ark_mcp.tools._task_execution import context_log
 
 RECOMMENDED_POLL_AFTER_MS = 10_000
+# Vision AI accepts URLs and supplies no trustworthy duration at admission.
+# Reserve the 300-second maximum at USD 0.07/s without fetching caller URLs.
+OMNIHUMAN_MAX_COST_USD = 21.0
 
 
 class OmniHumanCreateTaskInput(BaseModel):
@@ -73,13 +77,15 @@ async def omnihuman_create_task(
 
     Returns a task_id; poll omnihuman_get_task, which persists the finished video
     (the provider URL expires after one hour). Submission is never retried
-    automatically. Requires background execution (ark_job_submit).
+    automatically. Requires background execution (ark_job_submit). The local
+    budget counts up to 300 seconds ($21) per accepted or uncertain submission.
     """
     runtime = get_runtime(ctx)
     settings = runtime.settings
     if not settings.has_omnihuman:
         raise ValueError(
-            "OmniHuman is not enabled. Set BYTEPLUS_OMNIHUMAN_ENABLED=true and BYTEPLUS_CV_API_KEY."
+            "Set BYTEPLUS_OMNIHUMAN_ENABLED=true and configure BYTEPLUS_CV_API_KEY "
+            "or the BYTEPLUS_CV_ACCESS_KEY and BYTEPLUS_CV_SECRET_KEY pair."
         )
 
     owner = get_principal(ctx)
@@ -117,7 +123,12 @@ async def omnihuman_create_task(
     await context_log(ctx, "info", "Submitting OmniHuman 2.0 task")
     await ctx.report_progress(progress=20, total=100)
     try:
-        async with runtime.provider_limiters.acquire("vision-cv", owner):
+        async with billed_provider_slot(
+            ctx,
+            provider="vision-cv",
+            product="omnihuman",
+            estimated_cost_usd=OMNIHUMAN_MAX_COST_USD,
+        ):
             submission = await service.create(request)
     except ProviderError as exc:
         await context_log(ctx, "error", f"OmniHuman submission failed: {exc.message}")
@@ -125,7 +136,7 @@ async def omnihuman_create_task(
     finally:
         await service.close()
 
-    await runtime.ownership_store.record("vision-cv", submission.task_id, owner)
+    await claim_task(ctx, "vision-cv", submission.task_id)
     await ctx.report_progress(progress=100, total=100)
     log_info("omnihuman_create_task_accepted", task_id=submission.task_id)
     return OmniHumanCreateTaskOutput(
@@ -135,9 +146,4 @@ async def omnihuman_create_task(
     )
 
 
-TOOL_ANNOTATIONS = {
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": False,
-    "openWorldHint": True,
-}
+TOOL_ANNOTATIONS = tool_annotations()

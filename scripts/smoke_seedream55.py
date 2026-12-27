@@ -20,7 +20,6 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
-from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -36,7 +35,7 @@ if TYPE_CHECKING:
 BASE_CASES = ("t2i-opaque", "t2i-transparent", "reference-edit", "point-edit", "bbox-edit")
 CASE_NAMES = (*BASE_CASES, "pro-transparent")
 REPOSITORY = Path(__file__).resolve().parents[1]
-DIMENSIONS = (1024, 1024)
+REFERENCE_DIMENSIONS = (1024, 1024)
 
 
 class SmokeFailure(Exception):
@@ -53,10 +52,18 @@ class SmokeCase:
     name: str
     request: SeedreamGenerateInput
 
+    @property
+    def dimensions(self) -> tuple[int, int]:
+        width, height = (self.request.size or "").split("x")
+        return int(width), int(height)
+
 
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
     result.add_argument("--execute", action="store_true", help="Enable the live matrix.")
+    result.add_argument(
+        "--minimal", action="store_true", help="Use the 960x960 minimum for each selected output."
+    )
     result.add_argument(
         "--confirm-cost",
         type=float,
@@ -114,20 +121,21 @@ def safe_output_directory(directory: Path) -> Path:
 
 def synthetic_reference(*, transparent: bool) -> dict[str, str]:
     """Create a deterministic PNG locally, with real alpha for the Pro compatibility case."""
-    from PIL import Image, ImageDraw
+    from pyvips import Image
 
-    image = Image.new(
-        "RGBA" if transparent else "RGB",
-        DIMENSIONS,
-        (0, 0, 0, 0) if transparent else (255, 255, 255),
+    background = [0, 0, 0, 0] if transparent else [255, 255, 255]
+    blue: list[float] = [20, 100, 220, 255] if transparent else [20, 100, 220]
+    image = (
+        Image.black(*REFERENCE_DIMENSIONS).new_from_image(background).copy(interpretation="srgb")
     )
-    draw = ImageDraw.Draw(image)
-    draw.rounded_rectangle((256, 256, 768, 768), radius=48, fill=(20, 100, 220, 255))
-    stream = BytesIO()
-    image.save(stream, format="PNG")
+    image = image.draw_rect(blue, 304, 256, 417, 513, fill=True)
+    image = image.draw_rect(blue, 256, 304, 513, 417, fill=True)
+    for x in (304, 720):
+        for y in (304, 720):
+            image = image.draw_circle(blue, x, y, 48, fill=True)
     return {
         "kind": "base64",
-        "data": base64.b64encode(stream.getvalue()).decode("ascii"),
+        "data": base64.b64encode(image.pngsave_buffer()).decode("ascii"),
         "mime_type": "image/png",
     }
 
@@ -139,6 +147,7 @@ def build_cases(
     pro_model: str | None = None,
     selected: Sequence[str] | None = None,
     max_cases: int = 5,
+    minimal: bool = False,
 ) -> list[SmokeCase]:
     """Resolve exact configured families and validate every selected request locally."""
     from ark_mcp.config.model_capabilities import CapabilityRegistry
@@ -212,7 +221,7 @@ def build_cases(
         request = SeedreamGenerateInput.model_validate(
             {
                 "model": primary.model_id,
-                "size": "1024x1024",
+                "size": "960x960" if minimal else "1024x1024",
                 "background": "opaque",
                 "response_format": "b64_json",
                 "persist": True,
@@ -314,41 +323,26 @@ async def run_job(
 
 def inspect_image(data: bytes, case: SmokeCase) -> dict[str, Any]:
     """Decode persisted bytes and check format, dimensions, and actual alpha extrema."""
-    from PIL import Image
+    from ark_mcp.artifacts.image_inspection import measure_image_bytes
 
-    try:
-        expected = "JPEG" if case.request.output_format == "jpeg" else "PNG"
-        with Image.open(BytesIO(data)) as image:
-            if image.format != expected or image.size != DIMENSIONS:
-                raise SmokeFailure("image_format_or_dimensions")
-            image.verify()
-        with Image.open(BytesIO(data)) as image:
-            if image.format is None:
-                raise SmokeFailure("invalid_image_bytes")
-            image.load()
-            alpha_min, alpha_max = image.convert("RGBA").getchannel("A").getextrema()
-            if not isinstance(alpha_min, (int, float)) or not isinstance(alpha_max, (int, float)):
-                raise SmokeFailure("invalid_alpha_channel")
-            transparent = alpha_min < 255
-            if case.request.background == "transparent":
-                if image.format != "PNG" or not transparent or alpha_max == 0:
-                    raise SmokeFailure("missing_visible_alpha")
-            elif transparent:
-                raise SmokeFailure("unexpected_alpha")
-            return {
-                "output_format": image.format.lower(),
-                "width": image.width,
-                "height": image.height,
-                "has_transparency": transparent,
-                "alpha_min": alpha_min,
-                "alpha_max": alpha_max,
-                "bytes": len(data),
-                "sha256": hashlib.sha256(data).hexdigest(),
-            }
-    except SmokeFailure:
-        raise
-    except Exception:
-        raise SmokeFailure("invalid_image_bytes") from None
+    image = measure_image_bytes(data)
+    if isinstance(image, str):
+        raise SmokeFailure("invalid_image_bytes")
+    expected = "jpeg" if case.request.output_format == "jpeg" else "png"
+    if image.output_format != expected or (image.width, image.height) != case.dimensions:
+        raise SmokeFailure("image_format_or_dimensions")
+    transparent = image.alpha_min < 255
+    if case.request.background == "transparent":
+        if image.output_format != "png" or not transparent or image.alpha_max == 0:
+            raise SmokeFailure("missing_visible_alpha")
+    elif transparent:
+        raise SmokeFailure("unexpected_alpha")
+    return {
+        **image._asdict(),
+        "has_transparency": transparent,
+        "bytes": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }
 
 
 async def verify_output(
@@ -422,8 +416,8 @@ async def verify_output(
             "requested": {
                 "output_format": case.request.output_format,
                 "background": case.request.background,
-                "width": DIMENSIONS[0],
-                "height": DIMENSIONS[1],
+                "width": case.dimensions[0],
+                "height": case.dimensions[1],
             },
             "observed": observed,
             "provider_metadata": {
@@ -568,6 +562,7 @@ async def execute(args: argparse.Namespace) -> int:
         pro_model=args.pro_model,
         selected=args.selected,
         max_cases=args.max_cases,
+        minimal=args.minimal,
     )
     directory.mkdir(parents=True, exist_ok=True)
     run_directory = Path(tempfile.mkdtemp(prefix="seedream55-", dir=directory))

@@ -27,6 +27,7 @@ from ark_mcp.providers.modelark.generation_tasks import GenerationTaskService, t
 from ark_mcp.providers.modelark.schemas import GenerationTaskResponse
 from ark_mcp.providers.retry import call_with_retry
 from ark_mcp.runtime import OwnedTask, get_principal, get_runtime
+from ark_mcp.tools._catalog import tool_annotations
 from ark_mcp.tools._errors import provider_error_result
 from ark_mcp.tools._task_execution import context_log
 
@@ -81,12 +82,7 @@ class GenTaskPage(BaseModel):
     )
 
 
-TOOL_ANNOTATIONS = {
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": False,
-}
+TOOL_ANNOTATIONS = tool_annotations(read_only=True, idempotent=True, open_world=False)
 
 
 async def gen_task_list(input: GenTaskListInput, ctx: Context) -> GenTaskPage | ToolResult:
@@ -180,7 +176,8 @@ async def _list_owned(
 async def _fetch_slice(
     service: GenerationTaskService, input: GenTaskListInput, task_ids: list[str]
 ) -> dict[str, GenerationTaskResponse]:
-    if not task_ids:
+    wanted = set(task_ids)
+    if not wanted:
         return {}
     found: dict[str, GenerationTaskResponse] = {}
     page_num = 1
@@ -194,8 +191,17 @@ async def _fetch_slice(
                 model=input.model,
             )
         )
-        found.update({task.id: task for task in response.data if task.id in task_ids})
-        if len(response.data) < _PROVIDER_PAGE_SIZE or len(found) >= len(task_ids):
+        # Every continuing page must add an owned ID. A repeated full page
+        # would otherwise keep this request open indefinitely.
+        previous = len(found)
+        found.update({task.id: task for task in response.data if task.id in wanted})
+        if len(found) in (previous, len(wanted)) or response.has_more is False:
+            return found
+        if (
+            response.has_more is None
+            and len(response.data) < _PROVIDER_PAGE_SIZE
+            and len(found) >= response.total
+        ):
             return found
         page_num += 1
 

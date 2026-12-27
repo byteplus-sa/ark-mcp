@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from enum import StrEnum
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal, Self
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -30,8 +32,13 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
 
+from ark_mcp.domain import pricing
+
 if TYPE_CHECKING:
+    from collections.abc import Iterator, Mapping
     from urllib.parse import SplitResult
+
+    from ark_mcp.config.model_capabilities import CapabilityRegistry
 
 
 def _parse_setting_url(value: str, setting: str) -> SplitResult:
@@ -41,11 +48,39 @@ def _parse_setting_url(value: str, setting: str) -> SplitResult:
         raise ValueError(f"{setting} must contain a valid URL.") from None
 
 
-def _configured_family[Family: StrEnum](kind: type[Family], value: str, setting: str) -> Family:
+def validate_asset_callback_url(callback_url: str, field: str) -> None:
+    """Check the client-side redirect without fetching it or exposing the URL."""
     try:
-        return kind(value)
+        parsed = urlsplit(callback_url)
+        valid = (
+            parsed.scheme == "https"
+            and bool(parsed.hostname)
+            and parsed.username is None
+            and parsed.port != 0
+            and callback_url.isprintable()
+            and " " not in callback_url
+            and "\\" not in callback_url
+        )
     except ValueError:
-        raise ValueError(f"{setting} is not a valid {kind.__name__}.") from None
+        valid = False
+    if not valid:
+        raise ValueError(f"{field} must be an HTTPS URL without embedded credentials.")
+
+
+def _configured_family[Family: StrEnum](
+    kind: type[Family], prefix: str, model: str, override: str, defaults: Mapping[str, Family]
+) -> Family:
+    """Resolve explicit families first. Only exact built-in IDs have defaults."""
+    if value := override.strip().lower():
+        try:
+            return kind(value)
+        except ValueError:
+            raise ValueError(f"{prefix}_MODEL_FAMILY is not a valid {kind.__name__}.") from None
+    if model in defaults:
+        return defaults[model]
+    raise ValueError(
+        f"A custom {prefix}_DEFAULT_MODEL requires {prefix}_MODEL_FAMILY or {prefix}_MODEL_BINDINGS."
+    )
 
 
 def resolve_env_file() -> str:
@@ -127,6 +162,16 @@ class SeedUnderstandingFamily(StrEnum):
     TURBO = "turbo"
 
 
+_IMAGE_FAMILIES = {
+    "dola-seedream-5-5-261028": SeedreamFamily.SEEDREAM_5_5,
+    "dola-seedream-5-0-pro-260628": SeedreamFamily.PRO,
+}
+_UNDERSTANDING_FAMILIES = {
+    "dola-seed-2-1-turbo-260628": SeedUnderstandingFamily.TURBO,
+    "dola-seed-evolving": SeedUnderstandingFamily.PRO,
+}
+
+
 class AuthMode(StrEnum):
     LOCAL = "local"
     API_KEY = "api_key"
@@ -180,8 +225,30 @@ class Settings(BaseSettings):
     )
     cv_api_key: str = Field(
         default="",
+        repr=False,
         validation_alias="BYTEPLUS_CV_API_KEY",
         description="BytePlus Vision AI Bearer API key for OmniHuman.",
+    )
+    cv_access_key: str = Field(
+        default="",
+        repr=False,
+        exclude=True,
+        validation_alias="BYTEPLUS_CV_ACCESS_KEY",
+        description="Dedicated access key for signed Vision AI requests instead of bearer auth.",
+    )
+    cv_secret_key: str = Field(
+        default="",
+        repr=False,
+        exclude=True,
+        validation_alias="BYTEPLUS_CV_SECRET_KEY",
+        description="Dedicated secret key paired with BYTEPLUS_CV_ACCESS_KEY.",
+    )
+    cv_session_token: str = Field(
+        default="",
+        repr=False,
+        exclude=True,
+        validation_alias="BYTEPLUS_CV_SESSION_TOKEN",
+        description="Session token when the Vision AI signing keys are temporary credentials.",
     )
 
     # --- Provider base URLs --------------------------------------------------
@@ -198,7 +265,7 @@ class Settings(BaseSettings):
     cv_base_url: str = Field(
         default="https://openapi.cv.bytepluses.com",
         validation_alias="BYTEPLUS_CV_BASE_URL",
-        description="BytePlus Vision AI HTTPS API base URL.",
+        description="Vision AI bearer API base URL. Signed calls always use cv.byteplusapi.com.",
     )
 
     # --- OmniHuman feature flag ----------------------------------------------
@@ -208,7 +275,7 @@ class Settings(BaseSettings):
         validation_alias="BYTEPLUS_OMNIHUMAN_ENABLED",
         description=(
             "Feature flag for OmniHuman 2.0 tools. Disabled by default. When false, no "
-            "OmniHuman tools are registered even if BYTEPLUS_CV_API_KEY is configured."
+            "OmniHuman tools are registered even if Vision AI credentials are configured."
         ),
     )
     omnihuman_req_key: str = Field(
@@ -304,10 +371,9 @@ class Settings(BaseSettings):
         default="off",
         validation_alias="BYTEPLUS_MODELARK_ASSET_REFERENCE_MODE",
         description=(
-            "How Seedream and Seed Audio treat asset://<id> references. Seedance accepts "
-            "them natively; Seedream and Seed Audio reject them (HTTP 400, 2026-09-24 probe). "
-            "'off' rejects them locally; 'resolve' swaps in the asset's temporary GetAsset "
-            "URL (experimental, needs AK/SK)."
+            "How Seedream and Seed Audio 1.0 handle asset://<id>. 'off' rejects them locally. "
+            "'resolve' substitutes the temporary GetAsset URL (experimental, needs AK/SK). "
+            "Seedance accepts asset URIs natively. Seed Audio 1.5 always rejects them."
         ),
     )
     seedance_asset_preflight: bool = Field(
@@ -633,9 +699,8 @@ class Settings(BaseSettings):
         ge=1,
         validation_alias="PRINCIPAL_MAX_CONCURRENCY",
     )
-    daily_budget_usd: float = Field(
+    daily_budget_usd: pricing.UsdAmount = Field(
         default=0.0,
-        ge=0,
         validation_alias="DAILY_BUDGET_USD",
         description="Per-principal UTC daily limit. Zero records usage without blocking.",
     )
@@ -661,6 +726,19 @@ class Settings(BaseSettings):
 
     # --- Convenience flags ---------------------------------------------------
 
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Self:
+        """A copied server configuration must rebuild the registry from its own bindings."""
+        copied = super().model_copy(update=update, deep=deep)
+        copied.__dict__.pop("capabilities", None)
+        return copied
+
+    @cached_property
+    def capabilities(self) -> CapabilityRegistry:
+        """Model bindings belong to this settings instance, including in embedded servers."""
+        from ark_mcp.config.model_capabilities import CapabilityRegistry
+
+        return CapabilityRegistry(self)
+
     @property
     def has_modelark(self) -> bool:
         """Whether a ModelArk data plane API key is configured."""
@@ -683,8 +761,26 @@ class Settings(BaseSettings):
 
     @property
     def has_omnihuman(self) -> bool:
-        """Whether OmniHuman 2.0 is enabled and a Vision AI API key is configured."""
-        return self.omnihuman_enabled and bool(self.cv_api_key)
+        """Whether OmniHuman 2.0 is enabled with dedicated Vision AI credentials."""
+        return self.omnihuman_enabled and bool(
+            self.cv_api_key or (self.cv_access_key and self.cv_secret_key)
+        )
+
+    def validate_cv_credentials(self) -> None:
+        """Require one complete Vision AI credential set if signing is selected."""
+        fields = (self.cv_access_key, self.cv_secret_key, self.cv_session_token)
+        if not any(fields):
+            return
+        if self.cv_api_key:
+            raise ValueError("BYTEPLUS_CV_API_KEY cannot be combined with Vision AI signing keys.")
+        if not (self.cv_access_key and self.cv_secret_key):
+            raise ValueError(
+                "Signed Vision AI requires BYTEPLUS_CV_ACCESS_KEY and BYTEPLUS_CV_SECRET_KEY."
+            )
+        if any(not value.isascii() or not value.isprintable() or " " in value for value in fields):
+            raise ValueError(
+                "Vision AI signing credentials must be printable ASCII without spaces."
+            )
 
     @property
     def has_modelark_openapi(self) -> bool:
@@ -719,6 +815,13 @@ class Settings(BaseSettings):
         if self.object_storage_backend == "s3":
             return self.s3_presign_ttl_seconds
         return self.tos_presign_ttl_seconds
+
+    @property
+    def daily_budget_limit(self) -> float | None:
+        """Check unvalidated settings copies before interpreting zero as record-only mode."""
+        if not pricing.valid_usd_amount(self.daily_budget_usd):
+            raise ValueError("DAILY_BUDGET_USD must be a finite nonnegative amount.")
+        return self.daily_budget_usd or None
 
     @property
     def output_root_paths(self) -> list[str]:
@@ -781,64 +884,35 @@ class Settings(BaseSettings):
     def validate_model_bindings(self) -> Settings:
         """Resolve compatibility settings without model-ID string inference."""
         if not self.seedream_model_bindings:
-            family = self.seedream_model_family.strip().lower()
-            if not family:
-                if self.seedream_default_model == "dola-seedream-5-5-261028":
-                    family = SeedreamFamily.SEEDREAM_5_5
-                elif self.seedream_default_model == "dola-seedream-5-0-pro-260628":
-                    family = SeedreamFamily.PRO
-                else:
-                    raise ValueError(
-                        "A custom SEEDREAM_DEFAULT_MODEL requires "
-                        "SEEDREAM_MODEL_FAMILY or SEEDREAM_MODEL_BINDINGS."
-                    )
-            self.seedream_model_bindings = [
-                ImageModelBinding(
-                    model_id=self.seedream_default_model,
-                    family=_configured_family(SeedreamFamily, family, "SEEDREAM_MODEL_FAMILY"),
-                )
-            ]
+            image = self.seedream_default_model
+            family = _configured_family(
+                SeedreamFamily, "SEEDREAM", image, self.seedream_model_family, _IMAGE_FAMILIES
+            )
+            self.seedream_model_bindings = [ImageModelBinding(model_id=image, family=family)]
 
         if not self.seedance_model_bindings:
-            family = self.seedance_model_family.strip().lower()
-            if not family:
-                family = _SEEDANCE_BUILTINS.get(self.seedance_default_model, "")
-                if not family:
-                    raise ValueError(
-                        "A custom SEEDANCE_DEFAULT_MODEL requires "
-                        "SEEDANCE_MODEL_FAMILY or SEEDANCE_MODEL_BINDINGS."
-                    )
-            self.seedance_model_bindings = [
-                VideoModelBinding(
-                    model_id=self.seedance_default_model,
-                    family=_configured_family(SeedanceFamily, family, "SEEDANCE_MODEL_FAMILY"),
-                )
-            ]
+            video = self.seedance_default_model
+            video_family = _configured_family(
+                SeedanceFamily, "SEEDANCE", video, self.seedance_model_family, _SEEDANCE_BUILTINS
+            )
+            self.seedance_model_bindings = [VideoModelBinding(model_id=video, family=video_family)]
             self.seedance_model_bindings.extend(
                 VideoModelBinding(model_id=model_id, family=extra_family)
                 for model_id, extra_family in _SEEDANCE_ADDITIONAL_MODELS.items()
-                if model_id != self.seedance_default_model
+                if model_id != video
             )
 
         if not self.seed_understanding_model_bindings:
-            family = self.seed_understanding_model_family.strip().lower()
-            if not family:
-                if self.seed_understanding_default_model == "dola-seed-2-1-turbo-260628":
-                    family = SeedUnderstandingFamily.TURBO
-                elif self.seed_understanding_default_model == "dola-seed-evolving":
-                    family = SeedUnderstandingFamily.PRO
-                else:
-                    raise ValueError(
-                        "A custom SEED_UNDERSTANDING_DEFAULT_MODEL requires "
-                        "SEED_UNDERSTANDING_MODEL_FAMILY or SEED_UNDERSTANDING_MODEL_BINDINGS."
-                    )
+            model = self.seed_understanding_default_model
+            understanding = _configured_family(
+                SeedUnderstandingFamily,
+                "SEED_UNDERSTANDING",
+                model,
+                self.seed_understanding_model_family,
+                _UNDERSTANDING_FAMILIES,
+            )
             self.seed_understanding_model_bindings = [
-                UnderstandingModelBinding(
-                    model_id=self.seed_understanding_default_model,
-                    family=_configured_family(
-                        SeedUnderstandingFamily, family, "SEED_UNDERSTANDING_MODEL_FAMILY"
-                    ),
-                )
+                UnderstandingModelBinding(model_id=model, family=understanding)
             ]
 
         for label, bindings, default_model in (
@@ -901,6 +975,7 @@ class Settings(BaseSettings):
             and self.mcp_host not in {"127.0.0.1", "::1", "localhost"}
         ):
             raise ValueError("HTTP on a non-loopback host requires MCP_AUTH_MODE=api_key.")
+        self.validate_cv_credentials()
         if bool(self.modelark_access_key) != bool(self.modelark_secret_key):
             raise ValueError(
                 "BYTEPLUS_MODELARK_ACCESS_KEY and BYTEPLUS_MODELARK_SECRET_KEY must both be set "
@@ -912,14 +987,10 @@ class Settings(BaseSettings):
                 "BYTEPLUS_MODELARK_SECRET_KEY."
             )
         if self.modelark_asset_verify_callback_url:
-            parsed_callback = _parse_setting_url(
+            validate_asset_callback_url(
                 self.modelark_asset_verify_callback_url,
                 "BYTEPLUS_MODELARK_ASSET_VERIFY_CALLBACK_URL",
             )
-            if parsed_callback.scheme != "https" or not parsed_callback.hostname:
-                raise ValueError(
-                    "BYTEPLUS_MODELARK_ASSET_VERIFY_CALLBACK_URL must be an HTTPS URL."
-                )
         if self.modelark_asset_reference_mode == "resolve" and not self.has_modelark_openapi:
             raise ValueError(
                 "BYTEPLUS_MODELARK_ASSET_REFERENCE_MODE=resolve requires "
@@ -947,8 +1018,21 @@ class Settings(BaseSettings):
         return self
 
 
+_active_settings: ContextVar[Settings | None] = ContextVar("ark_settings", default=None)
+
+
+@contextmanager
+def use_settings(settings: Settings) -> Iterator[None]:
+    """Bind provider defaults to the server executing this call, including in workers."""
+    token = _active_settings.set(settings)
+    try:
+        yield
+    finally:
+        _active_settings.reset(token)
+
+
 @lru_cache(maxsize=1)
-def get_settings() -> Settings:
+def _environment_settings() -> Settings:
     """Return cached application settings."""
     try:
         return Settings()
@@ -962,6 +1046,20 @@ def get_settings() -> Settings:
         raise ValueError(
             "Could not read Ark MCP configuration. Check JSON values and configured settings sources."
         ) from None
+
+
+class _SettingsProvider:
+    """Preserve the cached getter interface while allowing concurrent server calls."""
+
+    cache_clear = staticmethod(_environment_settings.cache_clear)
+    cache_info = staticmethod(_environment_settings.cache_info)
+    cache_parameters = staticmethod(_environment_settings.cache_parameters)
+
+    def __call__(self) -> Settings:
+        return _active_settings.get() or _environment_settings()
+
+
+get_settings = _SettingsProvider()
 
 
 def refresh_settings() -> Settings:

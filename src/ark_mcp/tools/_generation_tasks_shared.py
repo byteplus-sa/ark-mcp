@@ -207,8 +207,7 @@ def build_gen_task(
     error = None
     if task.error and (task.error.code or task.error.message):
         error = TaskError(code=task.error.code or None, message=task.error.message)
-    # ModelArk can echo settings beside content. Only merge declared settings,
-    # and keep nested values when a top-level field is absent or null.
+    # Merge declared top-level settings over nested values, preserving false and zero.
     settings = task.model_dump(include=set(SeedanceTaskSettings.model_fields), exclude_none=True)
     return GenTask(
         task_id=task.id,

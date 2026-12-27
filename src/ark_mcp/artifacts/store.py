@@ -90,6 +90,7 @@ class StoredArtifact(BaseModel):
     media_type: MediaType
     mime_type: str
     artifact_id: str
+    expires_at: str | None = None
 
     model_config = {"arbitrary_types_allowed": True}
 

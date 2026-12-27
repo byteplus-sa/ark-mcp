@@ -11,13 +11,9 @@ from __future__ import annotations
 
 from contextlib import suppress
 
-import truststore
-
-truststore.inject_into_ssl()
-
-from ark_mcp.config.env import get_settings  # noqa: E402
-from ark_mcp.observability.logger import info as log_info  # noqa: E402
-from ark_mcp.server import mcp  # noqa: E402
+from ark_mcp.config.env import get_settings
+from ark_mcp.observability.logger import info as log_info
+from ark_mcp.server import mcp
 
 
 def main() -> None:

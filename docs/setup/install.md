@@ -68,7 +68,7 @@ done. Never paste keys into chat or client configuration.
 | --- | --- |
 | Images, video, image/video/audio understanding | ModelArk |
 | Audio generation and speech-to-text | Seed Speech |
-| Talking avatars | Vision AI, plus OmniHuman access |
+| Talking avatars | [Vision AI bearer or signing credentials](../api-keys.md#byteplus-vision-ai-omnihuman), plus OmniHuman access |
 
 See [Provider Keys](../api-keys.md) for where to obtain each key. Optional
 models and products such as Flash may have extra account access requirements.

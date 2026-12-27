@@ -12,37 +12,25 @@ sequence), error normalization, and diagnostic ``X-Tt-Logid`` capture.
 
 from __future__ import annotations
 
-import json
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any
 
-from ark_mcp.config.env import get_settings
-from ark_mcp.domain.errors import NormalizedProviderError, ProviderError, ProviderName
-from ark_mcp.observability.logger import error as log_error
-from ark_mcp.providers.base import BaseHttpGateway
+from ark_mcp.domain.errors import NormalizedProviderError, ProviderError
+from ark_mcp.providers.seed_speech.client import SpeechHttpGateway
 
 if TYPE_CHECKING:
     import httpx
 
+    from ark_mcp.config.env import Settings
 
-class SeedSpeechAsrHttpGateway(BaseHttpGateway):
+
+class SeedSpeechAsrHttpGateway(SpeechHttpGateway):
     """HTTP client for Seed Speech ASR submit + query."""
 
-    PROVIDER: ClassVar[ProviderName] = "seed-speech"
+    ERROR_EVENT = "seed_speech_asr_error"
 
-    def __init__(
-        self,
-        *,
-        api_key: str | None = None,
-        base_url: str | None = None,
-        timeout: float | None = None,
-        connect_timeout: float | None = None,
-    ) -> None:
-        settings = get_settings()
-        self._api_key = api_key or settings.seed_speech_api_key
-        self._base_url = (base_url or settings.seed_speech_asr_base_url).rstrip("/")
-        self._timeout = timeout or settings.request_timeout_ms / 1000
-        self._connect_timeout = connect_timeout or settings.connect_timeout_ms / 1000
-        self._client: httpx.AsyncClient | None = None
+    @staticmethod
+    def _defaults(settings: Settings) -> tuple[str, str]:
+        return settings.seed_speech_api_key, settings.seed_speech_asr_base_url
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -103,10 +91,22 @@ class SeedSpeechAsrHttpGateway(BaseHttpGateway):
         )
         if response.status_code >= 400:
             raise self.normalize_error(response, "submit")
+        # Older responses omit the header. Processing and queued are valid
+        # query states only. Submit has exactly one documented success code.
+        status = self._status(response)
+        if status is not None and status != self._SUCCESS_STATUS:
+            raise self._status_error(response, code=status, operation="submit")
         return request_id
 
-    _SUCCESS_STATUSES = frozenset({"20000000"})
+    _SUCCESS_STATUS = "20000000"
     _NON_TERMINAL_STATUSES = frozenset({"20000001", "20000002"})
+
+    @staticmethod
+    def _status(response: httpx.Response) -> str | None:
+        status: str | None = response.headers.get("x-api-status-code")
+        if status is None or (len(status) == 8 and status.isascii() and status.isdecimal()):
+            return status
+        return "INVALID_STATUS"
 
     async def query(self, *, task_id: str, sequence: int) -> dict[str, Any] | None:
         """Poll for ASR result. Returns None if still processing."""
@@ -122,7 +122,7 @@ class SeedSpeechAsrHttpGateway(BaseHttpGateway):
         )
         if response.status_code >= 400:
             raise self.normalize_error(response, "query")
-        api_status = response.headers.get("x-api-status-code")
+        api_status = self._status(response)
         if api_status is None:
             raise self._status_error(
                 response,
@@ -131,74 +131,36 @@ class SeedSpeechAsrHttpGateway(BaseHttpGateway):
             )
         if api_status in self._NON_TERMINAL_STATUSES:
             return None
-        if api_status in self._SUCCESS_STATUSES:
+        if api_status == self._SUCCESS_STATUS:
             try:
-                return cast("dict[str, Any]", response.json())
-            except json.JSONDecodeError:
-                raise self.normalize_error(response, "query") from None
-        raise self._status_error(
-            response,
-            code=api_status,
-            message=f"Seed Speech ASR query failed with status code {api_status}.",
-        )
+                result = response.json()
+            except (ValueError, RecursionError):
+                result = None
+            if not isinstance(result, dict) or not isinstance(result.get("result"), dict):
+                raise self._status_error(
+                    response, code="INVALID_RESPONSE", message="ASR returned no result object."
+                )
+            return result
+        raise self._status_error(response, code=api_status)
 
     @classmethod
-    def _status_error(cls, response: httpx.Response, *, code: str, message: str) -> ProviderError:
+    def _status_error(
+        cls,
+        response: httpx.Response,
+        *,
+        code: str,
+        operation: str = "query",
+        message: str | None = None,
+    ) -> ProviderError:
         return ProviderError(
             NormalizedProviderError(
                 provider=cls.PROVIDER,
-                operation="query",
+                operation=operation,
                 http_status=response.status_code,
                 code=code,
-                message=message,
+                message=message or f"Seed Speech ASR {operation} failed with status code {code}.",
                 request_id=cls.extract_request_id(response),
                 retryable=False,
-                ambiguous_completion=False,
+                ambiguous_completion=operation == "submit" and code == "INVALID_STATUS",
             )
         )
-
-    @staticmethod
-    def extract_request_id(response: httpx.Response) -> str | None:
-        value = response.headers.get("X-Tt-Logid") or response.headers.get("x-tt-logid")
-        return str(value) if value is not None else None
-
-    @classmethod
-    def normalize_error(cls, response: httpx.Response, operation: str) -> ProviderError:
-        log_id = cls.extract_request_id(response)
-        status = response.status_code
-
-        try:
-            body = response.json()
-        except json.JSONDecodeError:
-            body = {"message": response.text}
-
-        code = str(body.get("code", "")) if isinstance(body, dict) else ""
-        message = body.get("message", str(body)) if isinstance(body, dict) else str(body)
-
-        retryable = status == 429 or status >= 500
-        retry_after = response.headers.get("Retry-After")
-        try:
-            retry_after_seconds = float(retry_after) if retry_after is not None else None
-        except ValueError:
-            retry_after_seconds = None
-
-        normalized = NormalizedProviderError(
-            provider=cls.PROVIDER,
-            operation=operation,
-            http_status=status,
-            code=code or None,
-            message=message,
-            request_id=log_id,
-            retryable=retryable,
-            ambiguous_completion=status >= 500,
-            retry_after_seconds=retry_after_seconds,
-        )
-        log_error(
-            "seed_speech_asr_error",
-            operation=operation,
-            http_status=status,
-            code=normalized.code,
-            retryable=retryable,
-            log_id=log_id,
-        )
-        return ProviderError(normalized)

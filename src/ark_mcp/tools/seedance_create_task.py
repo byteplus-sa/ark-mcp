@@ -17,12 +17,14 @@ from pydantic import BaseModel, Field, JsonValue, model_validator
 
 from ark_mcp.config.env import get_settings
 from ark_mcp.config.model_capabilities import VideoCapabilities, get_capability_registry
-from ark_mcp.domain.models import VariationError, VariationSummary
+from ark_mcp.domain.models import VariationError
 from ark_mcp.observability.logger import info as log_info
+from ark_mcp.runtime import get_principal, get_runtime
 from ark_mcp.tools._asset_shared import preflight_seedance_assets
 from ark_mcp.tools._capability_checks import check_video_request, raise_on_violations
-from ark_mcp.tools._cost import estimate_cost
-from ark_mcp.tools._redaction import redact_media_url
+from ark_mcp.tools._catalog import tool_annotations
+from ark_mcp.tools._redaction import preview_references
+from ark_mcp.tools._seedance_cost import quote_seedance
 from ark_mcp.tools._seedance_shared import (
     DRAFT_RESOLUTION,
     DRAFT_REUSED_FIELDS,
@@ -65,64 +67,51 @@ class SeedanceCreateTaskInput(BaseModel):
         min_length=1,
         max_length=32000,
         description=(
-            "Video prompt (1-32,000 characters). Optional when media inputs or "
-            "variation_prompts are given."
+            "Video prompt (1-32,000 characters). Optional with media or variation_prompts. "
+            "Omit for Draft finals."
         ),
     )
     images: list[SeedanceImageInput] | None = Field(
         None,
         max_length=30,
         description=(
-            "Reference images (regular 2.5/2.6 up to 30, Flash up to 10). Each entry is a URL "
-            'string, "asset://<id>", or {"url", "role"} with role first_frame, last_frame or '
-            "reference_image (default for URL shorthand). Use one first_frame and optionally "
-            "one last_frame without any reference images, videos or audio."
+            "2.5/2.6 allow 30 images, Flash 10. URL or asset://<id> strings imply reference_image. "
+            "For frames use one first_frame with optional last_frame, no other media, auto mode."
         ),
     )
     videos: list[SeedanceVideoInput] | None = Field(
         None,
         max_length=10,
-        description="Reference videos (regular 2.5/2.6 up to 10, Flash up to 5). Entry forms as for images.",
+        description="Up to 10 videos on 2.5/2.6 or 5 on Flash. URL, asset://<id> or URL object.",
     )
     audios: list[SeedanceAudioInput] | None = Field(
         None,
         max_length=10,
         description=(
-            "Reference audio (regular 2.5/2.6 up to 10, Flash up to 5). Entry forms as "
-            "for images. 2.5 and 2.6 allow audio alone. 2.0 also needs an image or video."
+            "Up to 10 clips on 2.5/2.6 or 5 on Flash. Only 2.0 also needs an image or video."
         ),
     )
     model: str | None = Field(
         None,
-        description=(
-            "Exact model ID from ark_list_models(kind='video'); the default if omitted. With "
-            "draft_task_id, omit to reuse the Draft's model."
-        ),
+        description="Exact video model ID. Omit for the configured default or the Draft's model.",
     )
     resolution: Literal["480p", "720p", "1080p", "4k"] | None = Field(
         None,
         description=(
-            "2.6 accepts 720p, 1080p and 4k. 2.6 Flash accepts 480p, 720p and 1080p. "
-            "2.5 accepts all four resolutions. 2.5 Flash accepts 480p and 720p. "
-            "Draft preview: 480p. Draft final: 1080p (default) or 4k. "
-            "Per-model limits: ark_list_models."
+            "2.5 supports all sizes, 2.5 Flash 480p/720p. 2.6 supports 720p/1080p/4k, "
+            "2.6 Flash 480p/720p/1080p. Both default to 720p. "
+            "2.5 Drafts use 480p and render at 1080p (default) or 4k."
         ),
     )
     ratio: SeedanceRatio | None = Field(
         None,
-        description=(
-            "Aspect ratio; 'adaptive' is the provider default. Seedance 2.5/2.6 edit, extend and "
-            "first/last-frame requests require it omitted or 'adaptive'."
-        ),
+        description="For frame, edit or extend requests, omit or use the default 'adaptive'.",
     )
     duration: int | None = Field(
         None,
         ge=-1,
         le=30,
-        description=(
-            "Seconds: -1 for auto, or 4 up to the model maximum (2.0: 15, 2.5/2.6: 30). Task type "
-            "'edit' requires -1 or omitted."
-        ),
+        description="4-15s on 2.0, 4-30s on 2.5/2.6, or -1 for auto. For edit, omit or use -1.",
     )
     omni_reference_task_type: OmniReferenceTaskType | None = Field(
         None, description=OMNI_REFERENCE_TASK_TYPE_DESCRIPTION
@@ -130,19 +119,12 @@ class SeedanceCreateTaskInput(BaseModel):
     output_format: Literal["mp4", "mov"] | None = Field(
         None,
         description=(
-            "Container (2.5 and 2.6 families). 'mov' is H.264 4:4:4 with PCM audio for "
-            "post-production; some players cannot play it."
+            "2.5/2.6 container. Some players lack MOV support (H.264 4:4:4 with PCM audio)."
         ),
     )
-    generate_audio: bool | None = Field(
-        None, description="Whether to generate an audio track for the video."
-    )
-    watermark: bool | None = Field(
-        False, description="Whether to apply an AIGC watermark to the video."
-    )
-    return_last_frame: bool | None = Field(
-        None, description="Whether to return the last frame as a separate image output."
-    )
+    generate_audio: bool | None = Field(None, description="Generate an audio track.")
+    watermark: bool | None = Field(False, description="Apply the AIGC watermark.")
+    return_last_frame: bool | None = Field(None, description="Return the last frame as an image.")
     execution_expires_after: int | None = Field(
         None,
         ge=3600,
@@ -162,39 +144,32 @@ class SeedanceCreateTaskInput(BaseModel):
     )
     draft: bool | None = Field(
         None,
-        description=(
-            "Draft step 1 (regular 2.5 only): create a 480p preview billed as a normal 480p "
-            "video, then pass its task_id as draft_task_id. Exclusive with draft_task_id."
-        ),
+        description="Create a 480p preview on regular 2.5 only. Omit draft_task_id.",
     )
     draft_task_id: str | None = Field(
         None,
         min_length=1,
         description=(
-            "Draft step 2: succeeded Draft ID, at most 14 days old (7 if created before "
-            "2026-10-28 10:00 UTC+8), to render the final video. Omit prompt, media, duration, "
-            "ratio, generate_audio and omni_reference_task_type (the provider reuses the Draft's). "
-            "Set resolution to 1080p or 4k. Omitting it renders at 1080p. Requires variations=1."
+            "Render a succeeded Draft within 14 days (7 before 2026-10-28 10:00 UTC+8). "
+            "Set variations=1. Omit draft, prompt, media, duration, ratio, generate_audio "
+            "and omni_reference_task_type."
         ),
     )
     variations: int = Field(
         1,
         ge=1,
         le=MAX_VARIATIONS,
-        description=(
-            "Parallel tasks (1-5). Each is a separate billed task; failures are reported "
-            "per variation."
-        ),
+        description="1-5 parallel tasks with separate charges and errors.",
     )
     variation_prompts: list[Annotated[str, Field(min_length=1, max_length=32000)]] | None = Field(
         None,
-        description=("One prompt per variation, overriding prompt; exactly `variations` entries."),
+        description="One prompt per variation, overriding prompt; exactly `variations` entries.",
     )
     dry_run: bool = Field(
         False,
         description=(
-            "Validate and return the request bodies and a cost estimate; nothing is "
-            "submitted or billed."
+            "Preview requests and cost without submission or billing. Draft and asset checks "
+            "may read provider records."
         ),
     )
 
@@ -254,7 +229,9 @@ class SeedanceCreateTaskInput(BaseModel):
             return self
         has_media = bool(self.images or self.videos or self.audios)
         if not (self.prompt or self.variation_prompts or has_media):
-            raise ValueError("At least one of prompt, images, videos, or audios is required.")
+            raise ValueError(
+                "At least one of prompt, variation_prompts, images, videos, or audios is required."
+            )
         if self.variations > 1 and not (self.prompt or self.variation_prompts):
             raise ValueError("Either prompt or variation_prompts is required with variations > 1.")
         return self
@@ -308,8 +285,9 @@ class SeedanceCreatePreview(BaseModel):
     estimated_cost_usd: float = Field(
         ...,
         description=(
-            "Static estimate in USD for all requests; not a provider quote. Does not account "
-            "for video resolution or duration, including 4K."
+            "Planning estimate in USD for all variations. Uses the model, resolution, fixed "
+            "ratio and duration when known. Fixed overrides take priority. Video references, "
+            "adaptive dimensions and unknown rates can trigger a flat fallback that understates cost."
         ),
     )
 
@@ -335,12 +313,7 @@ class SeedanceCreateTaskOutput(BaseModel):
     )
 
 
-TOOL_ANNOTATIONS = {
-    "readOnlyHint": False,
-    "destructiveHint": False,
-    "idempotentHint": False,
-    "openWorldHint": True,
-}
+TOOL_ANNOTATIONS = tool_annotations()
 
 
 async def seedance_create_task(
@@ -348,12 +321,9 @@ async def seedance_create_task(
 ) -> SeedanceCreateTaskOutput | ToolResult:
     """Create Seedance video tasks, variations, or a free dry-run preview.
 
-    Choose model and limits with ark_list_models(kind='video'); invalid requests
-    fail before submission. Regular 2.5 and 2.6 support 4K. 2.6 Flash supports
-    480p, 720p and 1080p. Only regular 2.5 supports Draft. Draft previews are 480p
-    and finals are 1080p by default or 4K on request. Cost estimates are static.
-    Submit via ark_job_submit, then poll task IDs with gen_task_get; never resubmit
-    to poll, because each create starts new billed tasks.
+    Check limits with ark_list_models(kind='video'). Submit via ark_job_submit,
+    then poll task IDs with gen_task_get. Resubmission starts new billed tasks.
+    A successful poll can settle the reservation once at the saved token rate.
     """
     settings = get_settings()
     if not settings.has_modelark:
@@ -363,15 +333,21 @@ async def seedance_create_task(
     await context_log(ctx, "info", "Creating Seedance video generation task")
     await ctx.report_progress(progress=10, total=100)
 
+    draft_task = None
+    draft_has_video = None
     if input.draft_task_id is not None:
-        draft_task = await load_draft_task(input.draft_task_id, ctx)
-        if isinstance(draft_task, ToolResult):
-            return draft_task
+        loaded = await load_draft_task(input.draft_task_id, ctx)
+        if isinstance(loaded, ToolResult):
+            return loaded
+        draft_task = loaded
         if input.model is not None and input.model != draft_task.model:
             raise ValueError(
                 f"Model '{input.model}' does not match the Draft task's model "
                 f"'{draft_task.model}'. Omit model to reuse the Draft task's model."
             )
+        draft_has_video = await get_runtime(ctx).budget_ledger.video_input_flag(
+            get_principal(ctx), task_id=input.draft_task_id, model_id=draft_task.model
+        )
         input = input.model_copy(update={"model": draft_task.model})
 
     caps = get_capability_registry().resolve_video_model(input.model)
@@ -390,13 +366,43 @@ async def seedance_create_task(
         else [input.prompt] * input.variations
     )
 
+    quote = quote_seedance(input, caps, draft_task=draft_task, draft_has_video=draft_has_video)
+    total = quote.total(len(prompts))
     if input.dry_run:
-        return _preview(input, caps, media, prompts)
+        return _preview(input, caps, media, prompts, total)
+    log_info(
+        "cost_estimate",
+        product="video",
+        variations=len(prompts),
+        estimated_cost_usd=total,
+        price_source=quote.price_source,
+    )
     if input.variations == 1:
-        return await _create_single(input, ctx, caps, media, prompt=prompts[0])
-    summary = await run_seedance_variations(input, ctx, caps, media, prompts)
-    await ctx.report_progress(progress=100, total=100)
-    return _variations_output(caps, summary)
+        result = await execute_seedance_create(input, ctx, caps, media, quote, prompt=prompts[0])
+        if isinstance(result, ToolResult):
+            return result
+        task_id, request_id = result
+        log_info("seedance_create_task_complete", task_id=task_id, model=caps.model_id)
+        tasks = [SeedanceTaskRef(index=0, task_id=task_id, request_id=request_id)]
+        submitted = 1
+    else:
+        summary = await run_seedance_variations(input, ctx, caps, media, quote, prompts)
+        await ctx.report_progress(progress=100, total=100)
+        tasks = [
+            SeedanceTaskRef(
+                index=r.index, task_id=r.task_id, request_id=r.request_id, error=r.error
+            )
+            for r in summary.variations
+        ]
+        submitted = summary.succeeded
+    return SeedanceCreateTaskOutput(
+        model=caps.model_id,
+        family=caps.family.value,
+        tasks=tasks,
+        submitted=submitted,
+        failed=len(tasks) - submitted,
+        recommended_poll_after_ms=RECOMMENDED_POLL_AFTER_MS,
+    )
 
 
 def _apply_draft_final_resolution(
@@ -417,84 +423,27 @@ def _apply_draft_final_resolution(
     return input
 
 
-async def _create_single(
-    input: SeedanceCreateTaskInput,
-    ctx: Context,
-    caps: VideoCapabilities,
-    media: MediaPayloads,
-    *,
-    prompt: str | None,
-) -> SeedanceCreateTaskOutput | ToolResult:
-    result = await execute_seedance_create(input, ctx, caps, media, prompt=prompt)
-    if isinstance(result, ToolResult):
-        return result
-    task_id, request_id = result
-    log_info("seedance_create_task_complete", task_id=task_id, model=caps.model_id)
-    return SeedanceCreateTaskOutput(
-        model=caps.model_id,
-        family=caps.family.value,
-        tasks=[SeedanceTaskRef(index=0, task_id=task_id, request_id=request_id)],
-        submitted=1,
-        failed=0,
-        recommended_poll_after_ms=RECOMMENDED_POLL_AFTER_MS,
-    )
-
-
-def _variations_output(
-    caps: VideoCapabilities, summary: VariationSummary
-) -> SeedanceCreateTaskOutput:
-    return SeedanceCreateTaskOutput(
-        model=caps.model_id,
-        family=caps.family.value,
-        tasks=[
-            SeedanceTaskRef(
-                index=result.index,
-                task_id=result.task_id,
-                request_id=result.request_id,
-                error=result.error,
-            )
-            for result in summary.variations
-        ],
-        submitted=summary.succeeded,
-        failed=summary.failed,
-        recommended_poll_after_ms=RECOMMENDED_POLL_AFTER_MS,
-    )
-
-
 def _preview(
     input: SeedanceCreateTaskInput,
     caps: VideoCapabilities,
     media: MediaPayloads,
     prompts: list[str | None],
+    cost: float,
 ) -> SeedanceCreateTaskOutput:
+    preview_media = MediaPayloads(
+        images=preview_references(media.images),
+        videos=preview_references(media.videos),
+        audios=preview_references(media.audios, audio=True),
+    )
     requests = [
-        _redact(
-            build_seedance_request(input, caps, media, prompt=prompt).model_dump(exclude_none=True)
+        build_seedance_request(input, caps, preview_media, prompt=prompt).model_dump(
+            exclude_none=True
         )
         for prompt in prompts
     ]
-    cost = estimate_cost(product="video", variations=len(prompts), video_family=caps.family)
     return SeedanceCreateTaskOutput(
         model=caps.model_id,
         family=caps.family.value,
         dry_run=True,
         preview=SeedanceCreatePreview(requests=requests, estimated_cost_usd=cost),
     )
-
-
-def _redact(body: dict[str, JsonValue]) -> dict[str, JsonValue]:
-    content = body.get("content")
-    if isinstance(content, list):
-        body["content"] = [_redact_part(part) for part in content]
-    return body
-
-
-def _redact_part(part: JsonValue) -> JsonValue:
-    if not isinstance(part, dict):
-        return part
-    redacted: dict[str, JsonValue] = dict(part)
-    for key in ("image_url", "video_url", "audio_url"):
-        media = redacted.get(key)
-        if isinstance(media, dict) and isinstance(media.get("url"), str):
-            redacted[key] = {**media, "url": redact_media_url(str(media["url"]))}
-    return redacted

@@ -35,8 +35,8 @@ they can.
 5. `ark_job_cancel` stops the local worker only. A provider operation already
    accepted by BytePlus keeps running and billing.
 
-A `dry_run` call makes no provider request, so its job normally finishes by the
-first `ark_job_get`.
+A `dry_run` skips paid generation. Draft lookups and private asset checks
+can still contact the provider. Poll the job until it reaches a terminal state.
 
 **Native task alternative.** A client that negotiated
 `io.modelcontextprotocol/tasks` can call the tool directly with task metadata
@@ -226,7 +226,10 @@ does not grant asset administration; use existing authorized asset IDs there.
 - `dry_run: true` (Seedance, Seedream) validates against the model's limits
   and returns request bodies plus `estimated_cost_usd`, an estimate rather than
   billing or a provider quote. Seedream `preview.price_source` is `catalog`
-  (fresh cached account image rate) or `builtin` (fallback). Nothing is sent or billed.
+  (fresh cached account image rate) or `builtin` (fallback). Seedance can read a
+  Draft or check referenced assets during a dry run. No generation is submitted
+  or billed. Review [video pricing](tool-reference.md#video-pricing) before relying
+  on a flat estimate for a batch.
 
 ### Generation record lifecycle
 
@@ -263,7 +266,8 @@ Failures come back as tool results with `isError: true` and text of the form
 request_id=..., retryable=..., ambiguous_completion=...]`. There is no
 structured error payload, so read the bracketed fields. **`request_id` is the
 handle for reconciliation.** When `ambiguous_completion=True`, the operation
-may have succeeded: inspect the task or resource before any retry.
+may have succeeded. The server reports `retryable=False` for these errors,
+including individual variations. Inspect the task or resource before any retry.
 
 An `ambiguous_completion=True` error naming an output audit
 (`decision_in_reject_list`, code `55001310`) is the exception: it is a
@@ -302,7 +306,7 @@ is recorded but never blocked. Wait for the UTC rollover or raise the limit.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Tool missing from the tool list | Provider key or feature flag not set (`BYTEPLUS_OMNIHUMAN_ENABLED` plus a separate `BYTEPLUS_CV_API_KEY`, AK/SK, `TOS_*`/`S3_*`) | See [environment.md](environment.md) |
+| Tool missing from the tool list | Provider credentials or feature flag missing. OmniHuman requires `BYTEPLUS_OMNIHUMAN_ENABLED=true` and dedicated Vision AI bearer or signing credentials. | See [environment.md](environment.md) |
 | `Request is not valid for model ...` (Seedance, Seedream) | Request breaks that model's limits; every violation is listed | Fix each item or pick another model from `ark_list_models`; re-check with `dry_run: true` |
 | Model not found | Unknown ID (exact IDs only) | Use the did-you-mean hint or `ark_list_models` |
 | Artifact has `persistence_error` | Billed output, storage failed after retries | `id="provider-url"`: `seed_media_persist_url` before `source_url_expires_at`; `id="inline-fallback"`: bytes are in `fallback_data` |
@@ -331,11 +335,13 @@ is recorded but never blocked. Wait for the UTC rollover or raise the limit.
   and video (schema-enforced reviews via `response_format`, `json_retry=1`,
   `save_to` with `return_content="none"`), `seed_audio_understand` for audio
   reasoning, `speech_to_text` for word-level timings.
-- **Budget for Understanding before submission.** Both Understanding tools
-  reserve input and output cost before the completion request. Large media use
-  the model's input context for admission. Set `max_tokens` to the output size
-  the task needs, including reasoning. The server uses 32,768 when omitted and
-  settles the reservation against complete provider usage.
+- **Budget for understanding before submission.** The server reserves input
+  and output costs per attempt. Pure audio on `seed-2-0-lite-260428` reserves
+  50,400 estimated audio tokens plus text. Other media, including video
+  soundtracks, reserve the full input context. Set `max_tokens` to cover
+  reasoning and the answer. The default is 32,768. Settlement uses each
+  attempt's prompt length and reported audio and cache counts. The returned
+  usage sums all attempts.
 - **Verify saved media before approval** (see the QA section).
 - **Persist before cleaning up.** Provider URLs expire (2 h Seed Audio 1.0, 24 h
   image/video); `gen_task_cancel_or_delete` removes retrievable outputs.

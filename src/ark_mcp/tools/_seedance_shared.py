@@ -14,7 +14,8 @@ from typing import Any, ClassVar, Literal
 
 from fastmcp import Context
 from fastmcp.tools import ToolResult
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, GetJsonSchemaHandler, model_validator
+from pydantic_core import CoreSchema
 
 from ark_mcp.config.env import SEEDANCE_DRAFT_MAX_AGE_DAYS, get_settings
 from ark_mcp.config.model_capabilities import VideoCapabilities
@@ -25,24 +26,31 @@ from ark_mcp.domain.media import (
     MediaSource,
     validate_reference_url,
 )
-from ark_mcp.domain.models import VariationError, VariationResult, VariationSummary
+from ark_mcp.domain.models import VariationResult, VariationSummary
 from ark_mcp.observability.logger import info as log_info
 from ark_mcp.providers.modelark.generation_tasks import GenerationTaskService
 from ark_mcp.providers.modelark.schemas import (
     GenerationTaskResponse,
     SeedanceCreateProviderRequest,
 )
+from ark_mcp.providers.modelark.schemas import parse_provider_time as parse_created_at
 from ark_mcp.providers.modelark.seedance import SeedanceService
 from ark_mcp.providers.retry import call_with_retry
-from ark_mcp.runtime import billed_provider_slot, get_principal, get_runtime
+from ark_mcp.runtime import (
+    VideoCharge,
+    billed_provider_slot,
+    claim_task,
+    get_principal,
+    get_runtime,
+)
 from ark_mcp.tools._asset_shared import collect_asset_ids
-from ark_mcp.tools._cost import DEFAULT_MAX_CONCURRENT, estimate_cost, log_cost_estimate
 from ark_mcp.tools._errors import provider_error_result
 from ark_mcp.tools._parallel import (
     VariationProgress,
-    run_variation_batch,
+    run_provider_variations,
     variation_batch_deadline,
 )
+from ark_mcp.tools._seedance_cost import SeedanceQuote
 from ark_mcp.tools._task_execution import context_log
 
 _IMAGE_INPUT_EXAMPLE = (
@@ -56,7 +64,38 @@ _AUDIO_INPUT_EXAMPLE = (
 )
 
 
-class SeedanceImageInput(MediaSource):
+class _ReferenceForms:
+    """Advertise the shorthand accepted by the before validators to strict MCP clients."""
+
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls, core_schema: CoreSchema, handler: GetJsonSchemaHandler
+    ) -> dict[str, Any]:
+        schema = handler(core_schema)
+        if handler.mode != "validation":
+            return schema
+        link = {"type": "string", "minLength": 1}
+        if schema.get("required") == ["kind"]:
+            # Ajv strictRequired needs each branch to declare its required key.
+            # The parent still validates explicit kinds and all common fields.
+            del schema["required"]
+            schema["anyOf"] = [
+                {
+                    "properties": {"kind": {"description": "URL or Base64 input."}},
+                    "required": ["kind"],
+                },
+                {
+                    "properties": {
+                        "url": {**link, "description": "HTTPS or asset:// media reference."},
+                        "data": {"enum": [None, ""], "description": "Omit for URL shorthand."},
+                    },
+                    "required": ["url"],
+                },
+            ]
+        return {"anyOf": [schema, link]}
+
+
+class SeedanceImageInput(_ReferenceForms, MediaSource):
     """Image input with an optional role for Seedance."""
 
     MEDIA_CATEGORY: ClassVar[MediaType] = MediaType.IMAGE
@@ -65,7 +104,7 @@ class SeedanceImageInput(MediaSource):
     url: str | None = Field(default=None, description=ASSET_REFERENCE_URL_DESCRIPTION)
     role: Literal["first_frame", "last_frame", "reference_image"] | None = Field(
         None,
-        description="Role of this image: first_frame, last_frame, or reference_image. If omitted, provider default applies.",
+        description="Defaults to reference_image for URL shorthand, provider default with kind.",
     )
 
     @model_validator(mode="before")
@@ -87,23 +126,20 @@ class SeedanceImageInput(MediaSource):
         return data
 
 
-class SeedanceVideoInput(BaseModel):
+class SeedanceVideoInput(_ReferenceForms, BaseModel):
     """Video reference input for Seedance."""
 
     kind: Literal["url"] = Field(
         "url",
-        description="Media source kind. Always 'url' for video references.",
+        description="Video references require a URL.",
     )
     url: str = Field(
         ...,
-        description=(
-            "HTTPS URL of the reference video, or 'asset://<asset_id>' for an Active private "
-            "Video asset."
-        ),
+        description="HTTPS video URL or asset://<asset_id> for an Active private video.",
     )
     role: Literal["reference_video"] = Field(
         "reference_video",
-        description="Role of this input. Always 'reference_video'.",
+        description="Use as reference video.",
     )
 
     @model_validator(mode="before")
@@ -122,7 +158,7 @@ class SeedanceVideoInput(BaseModel):
         return self
 
 
-class SeedanceAudioInput(MediaSource):
+class SeedanceAudioInput(_ReferenceForms, MediaSource):
     """Audio reference input for Seedance."""
 
     MEDIA_CATEGORY: ClassVar[MediaType] = MediaType.AUDIO
@@ -131,7 +167,7 @@ class SeedanceAudioInput(MediaSource):
     url: str | None = Field(default=None, description=ASSET_REFERENCE_URL_DESCRIPTION)
     role: Literal["reference_audio"] = Field(
         "reference_audio",
-        description="Role of this input. Always 'reference_audio'.",
+        description="Use as reference audio.",
     )
 
     @model_validator(mode="before")
@@ -150,10 +186,8 @@ class SeedanceAudioInput(MediaSource):
 OmniReferenceTaskType = Literal["auto", "reference", "edit", "extend"]
 
 OMNI_REFERENCE_TASK_TYPE_DESCRIPTION = (
-    "Seedance 2.5/2.6 task type: 'auto' (inferred, default), 'reference', 'edit' or 'extend'. "
-    "'edit' and 'extend' need a reference video and ratio omitted or 'adaptive'; 'edit' also "
-    "needs duration omitted or -1. Write the prompt to match the type or the task fails "
-    "with TaskTypeMismatch."
+    "2.5/2.6 infer the type by default. Match the prompt to avoid TaskTypeMismatch. "
+    "Edit and extend require a video and adaptive ratio. For edit, omit duration or use -1."
 )
 
 _ADAPTIVE_RATIO = "adaptive"
@@ -286,18 +320,30 @@ def build_seedance_request(
 async def submit_seedance_request(
     ctx: Context,
     service: SeedanceService,
-    caps: VideoCapabilities,
+    quote: SeedanceQuote,
     request: SeedanceCreateProviderRequest,
 ) -> tuple[str, str | None]:
     """Submit one billed Seedance task and record its owner; raises ``ProviderError``."""
+    charge = None
+    if quote.rate_per_million is not None:
+        charge = VideoCharge(
+            model_id=quote.model_id,
+            rate_per_million=quote.rate_per_million,
+            has_video=quote.has_video,
+            resolution=quote.resolution,
+        )
     async with billed_provider_slot(
         ctx,
         provider="modelark",
         product="video",
-        estimated_cost_usd=estimate_cost(product="video", variations=1, video_family=caps.family),
+        estimated_cost_usd=quote.amount_usd,
+        video_charge=charge,
     ):
         task_id, request_id = await call_with_retry(lambda: service.create_task(request))
-    await get_runtime(ctx).ownership_store.record("modelark", task_id, get_principal(ctx))
+        if charge is not None:
+            charge.task_id = task_id
+    # Preserve billing for accepted submissions even if a reused ID conflicts.
+    await claim_task(ctx, "modelark", task_id)
     return task_id, request_id
 
 
@@ -306,16 +352,16 @@ async def execute_seedance_create(
     ctx: Context,
     caps: VideoCapabilities,
     media: MediaPayloads,
+    quote: SeedanceQuote,
     *,
     prompt: str | None,
 ) -> tuple[str, str | None] | ToolResult:
     """Create one Seedance task; returns ``(task_id, request_id)`` or a provider error result."""
     await ctx.report_progress(progress=50, total=100)
     provider_request = build_seedance_request(request, caps, media, prompt=prompt)
-    log_cost_estimate(product="video", variations=1, video_family=caps.family)
     service = SeedanceService()
     try:
-        task_id, request_id = await submit_seedance_request(ctx, service, caps, provider_request)
+        task_id, request_id = await submit_seedance_request(ctx, service, quote, provider_request)
     except ProviderError as exc:
         await context_log(ctx, "error", f"Seedance task creation failed: {exc.message}")
         return provider_error_result(exc)
@@ -331,74 +377,30 @@ async def run_seedance_variations(
     ctx: Context,
     caps: VideoCapabilities,
     media: MediaPayloads,
+    quote: SeedanceQuote,
     prompts: list[str | None],
 ) -> VariationSummary:
     """Submit one Seedance task per prompt in parallel, capturing failures per variation."""
     settings = get_settings()
-    log_cost_estimate(product="video", variations=len(prompts), video_family=caps.family)
+    # Only the text changes. Build large inline media URIs once per batch.
+    template = build_seedance_request(request, caps, media, prompt=None)
     service = SeedanceService()
 
     async def create_one(index: int, progress: VariationProgress) -> VariationResult:
-        try:
-            provider_request = build_seedance_request(request, caps, media, prompt=prompts[index])
-            progress.phase = "generating"
-            task_id, request_id = await submit_seedance_request(
-                ctx, service, caps, provider_request
-            )
-            return VariationResult(index=index, task_id=task_id, request_id=request_id)
-        except ProviderError as exc:
-            return VariationResult(
-                index=index,
-                error=VariationError(
-                    code=exc.code or "PROVIDER_ERROR",
-                    message=exc.message,
-                    request_id=exc.request_id,
-                    retryable=exc.retryable,
-                    ambiguous_completion=bool(exc.ambiguous_completion),
-                ),
-                request_id=exc.request_id,
-            )
-        except Exception as exc:
-            return VariationResult(
-                index=index, error=VariationError(code="UNEXPECTED_ERROR", message=str(exc))
-            )
+        content = SeedanceService.build_content(prompt=prompts[index]) + template.content
+        provider_request = template.model_copy(update={"content": content})
+        progress.phase = "generating"
+        task_id, request_id = await submit_seedance_request(ctx, service, quote, provider_request)
+        return VariationResult(index=index, task_id=task_id, request_id=request_id)
 
-    try:
-        summary = await run_variation_batch(
-            count=len(prompts),
-            factory=create_one,
-            batch_deadline=variation_batch_deadline(len(prompts), settings, persists=False),
-            max_concurrent=DEFAULT_MAX_CONCURRENT,
-        )
-    finally:
-        await service.close()
-    log_info(
-        "seedance_variations_complete",
-        model=caps.model_id,
-        total=summary.total,
-        succeeded=summary.succeeded,
-        failed=summary.failed,
+    return await run_provider_variations(
+        len(prompts),
+        create_one,
+        product="seedance",
+        model_id=caps.model_id,
+        close=service.close,
+        batch_deadline=variation_batch_deadline(len(prompts), settings, persists=False),
     )
-    return summary
-
-
-def parse_created_at(raw: int | float | str | None) -> datetime | None:
-    """Parse a provider ``created_at`` (epoch seconds or ISO-8601) to an aware datetime.
-
-    Returns ``None`` when the value is missing or unparsable so the local age
-    check is skipped and the provider has the final say.
-    """
-    if isinstance(raw, bool):
-        return None
-    if isinstance(raw, (int, float)):
-        return datetime.fromtimestamp(raw, tz=UTC)
-    if isinstance(raw, str):
-        try:
-            parsed = datetime.fromisoformat(raw)
-        except ValueError:
-            return None
-        return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
-    return None
 
 
 async def load_draft_task(draft_task_id: str, ctx: Context) -> GenerationTaskResponse | ToolResult:

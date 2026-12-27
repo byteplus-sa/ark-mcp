@@ -11,11 +11,16 @@ import ipaddress
 import socket
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Annotated
 from urllib.parse import SplitResult, urlsplit
 
 import httpx
+from pydantic import AnyUrl, TypeAdapter, UrlConstraints
 
 from ark_mcp.observability.logger import warning as log_warning
+
+HttpsUrl = Annotated[AnyUrl, UrlConstraints(allowed_schemes=["https"])]
+_HTTPS_URL = TypeAdapter(HttpsUrl)
 
 
 class UrlValidationError(ValueError):
@@ -114,6 +119,24 @@ def validate_url_syntax(url: str, *, allow_http: bool = False) -> tuple[SplitRes
     return parsed, hostname, port
 
 
+def is_valid_provider_url(url: str) -> bool:
+    """Check provider link syntax and literal IPs without rewriting signed bytes or doing DNS."""
+    if not url.isprintable() or " " in url or "\\" in url:
+        return False
+    try:
+        validate_url_syntax(url)
+        # URL clients can interpret abbreviated or hexadecimal hosts as IPv4.
+        host = (_HTTPS_URL.validate_python(url).host or "").strip("[]").rstrip(".")
+        suffix = host.rpartition(".")[2]
+        if not host or suffix == "localhost":
+            return False
+        if ":" in host or suffix.isdigit():
+            return not _is_blocked_address(ipaddress.ip_address(host))
+    except ValueError:
+        return False
+    return True
+
+
 def resolve_public_addresses(
     hostname: str,
     port: int,
@@ -178,10 +201,10 @@ def validate_url(
 
 
 def make_safe_client(*, timeout: float, connect_timeout: float) -> httpx.AsyncClient:
-    """Create an ``httpx.AsyncClient`` with SSRF-safe redirect handling.
+    """Create an HTTP client with automatic redirects disabled.
 
-    Revalidates every redirect target through ``validate_url`` to prevent
-    redirect-to-private-IP attacks.
+    The caller must validate each destination. Use ``SafeDownloader`` for
+    untrusted media URLs that require address pinning and redirect checks.
     """
     return httpx.AsyncClient(
         timeout=httpx.Timeout(timeout, connect=connect_timeout),

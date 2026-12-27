@@ -199,9 +199,18 @@ management acts on the whole BytePlus account rather than per MCP principal.
 Shared-key HTTP excludes every asset scope; use trusted local stdio for
 administration. The real-person
 verification `h5_link` embeds temporary credentials: it is returned to the
-caller but never logged. `asset://<asset_id>` references are validated by
-shape and never fetched by the server; `CreateAsset` source URLs pass the
-standard URL policy. See [assets.md](assets.md).
+caller but never logged. Seedance receives `asset://<asset_id>` directly.
+With signed preflight enabled, the server checks asset status. Experimental
+resolution for Seedream and Seed Audio 1.0 looks up the asset in the
+configured project and validates the temporary HTTPS URL before passing it
+to the provider. The same URL policy applies to `CreateAsset` sources.
+See [assets.md](assets.md).
+
+The ModelArk and Seed Speech gateways discard diagnostic fields that echo
+request credentials. They redact media links and inline data URIs in error
+messages and drop diagnostic IDs containing those references. A redirect or
+an unrecognized OpenAPI acknowledgement cannot confirm a mutation. Check the
+original asset or group by ID before retrying.
 
 ### Moderation lookup privacy and access
 
@@ -232,8 +241,8 @@ variables at startup (`TOS_ACCESS_KEY` / `TOS_SECRET_KEY` or
 `S3_ACCESS_KEY` / `S3_SECRET_KEY`) and never accepted as tool arguments.
 The bucket is **private** — presigned URLs grant temporary read access to
 individual objects. Object keys are server-generated UUIDs under a
-caller-supplied prefix; `key_prefix` is sanitized to alphanumeric, `-`, `_`,
-and `/`. File-path input is restricted to the `stdio` transport to prevent
+caller-supplied prefix. `key_prefix` must start with an ASCII letter or digit.
+It allows ASCII letters, digits, `-` and `_`, with `/` between nonempty segments. File-path input is restricted to the `stdio` transport to prevent
 remote file reads over HTTP.
 
 Uploaded object keys are recorded in the SQLite `object_key_ownership`
@@ -266,18 +275,21 @@ When deploying behind a public hostname, set **both** the public hostname
 
 ## Body-limit middleware (`security/http_middleware.py`)
 
-`RequestBodyLimitMiddleware` (ASGI) — the only custom ASGI middleware
-shipped in `security/`. Wired for HTTP transport only.
+`RequestBodyLimitMiddleware` (ASGI) applies to HTTP requests.
 
 | Env var | Default | Notes |
 |---|---|---|
 | `MCP_HTTP_MAX_BODY_BYTES` | `314_572_800` (300 MiB), `ge=1` | rejects oversized bodies; sized to inline the largest supported Base64 media upload (200 MiB video inflates ~4/3x) |
 
-Behavior: reads `Content-Length`; if `> max_bytes` → `413 "Request body too
-large"`; on unparseable `Content-Length` → `400`. It also wraps `receive` to
-enforce the limit on streamed bodies; if the response has already started,
-it re-raises `RequestBodyTooLarge` (the connection errors out rather than
-sending a clean 413 mid-stream).
+**Malformed or conflicting lengths return 400.** Repeated decimal values
+must agree, including when combined into a single header. A declared size above
+the limit returns **413**, even if the numeral exceeds the Python integer
+conversion limit. See [RFC 9110 §8.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6)
+and [RFC 9112 §6.3](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3).
+
+The middleware also counts bytes while reading streamed requests. If the
+response has already started, it raises `RequestBodyTooLarge` and the
+connection ends without a second response.
 
 ## Rate limiting (`security/http_middleware.py`)
 
@@ -383,10 +395,10 @@ generation and get tools, `save_to` on `seed_understand` and
   is re-checked against the roots, and publication uses that descriptor.
 - **Bounded comparison.** Only regular existing files are eligible for a
   content comparison. The server checks the opened file identity and size
-  before hashing at most the length of the new content. Local file I/O runs
+  before comparing the bytes in bounded chunks. Local file I/O runs
   off the event loop.
 - **No silent overwrite.** Publishing is exclusive unless `overwrite=true`; a
-  destination that already holds identical bytes (same SHA-256) is a success.
+  destination that already holds identical bytes (compared directly in chunks) is a success.
 
 Breaking change for `seed_media_export_artifact`: `destination_path` must now
 be absolute and inside an allowed root, and an existing file is no longer
@@ -434,9 +446,9 @@ Allowed MIME types:
 
 | Category | MIME types |
 |---|---|
-| Audio | `audio/wav`, `audio/x-wav`, `audio/wave`, `audio/mpeg`, `audio/mp3`, `audio/pcm`, `audio/x-pcm`, `audio/ogg`, `audio/ogg;codecs=opus`, `audio/webm` |
+| Audio | `audio/wav`, `audio/x-wav`, `audio/wave`, `audio/mpeg`, `audio/mp3`, `audio/aac`, `audio/x-aac`, `audio/mp4`, `audio/flac`, `audio/x-flac`, `audio/pcm`, `audio/x-pcm`, `audio/ogg`, `audio/ogg;codecs=opus`, `audio/webm` |
 | Image | `image/jpeg`, `image/jpg`, `image/png`, `image/webp` |
-| Video | `video/mp4`, `video/quicktime` |
+| Video | `video/mp4`, `video/quicktime`, `video/x-matroska` |
 
 `check_base64_size` estimates decoded size as `(len(stripped) * 3) // 4`
 (without full decode); `decode_base64_safely` validates then decodes.
@@ -454,13 +466,16 @@ with an under-reported size could bypass it. The provider enforces the
 
 ## TLS and provider URLs
 
-- `truststore.inject_into_ssl()` runs at module import in `server.py` and
-  `__main__.py`, so Python uses the macOS Keychain for TLS verification.
+- `truststore.inject_into_ssl()` runs in `ark_mcp/__init__.py` before storage SDK imports.
+  On macOS this enables Keychain trust for TLS verification.
 - Provider base URLs (`BYTEPLUS_MODELARK_BASE_URL`,
   `BYTEPLUS_SEED_AUDIO_BASE_URL`, `BYTEPLUS_CV_BASE_URL`) are
   validated at settings load: must be
   `https://` with a hostname and no embedded credentials; trailing slash
   stripped.
+- `BYTEPLUS_CV_BASE_URL` affects only Vision AI bearer requests. Signed
+  OmniHuman requests always target `https://cv.byteplusapi.com` and use
+  [dedicated Vision AI credentials](api-keys.md#byteplus-vision-ai-omnihuman).
 
 ## Settings caching
 

@@ -2,37 +2,21 @@
 
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import Any
 
 import httpx
 
-from ark_mcp.domain.errors import NormalizedProviderError, ProviderError
 from ark_mcp.domain.models import TaskUsage
 from ark_mcp.observability.logger import debug as log_debug
 from ark_mcp.providers.modelark.client import ModelArkGateway
-from ark_mcp.providers.modelark.schemas import GenerationTaskListResponse, GenerationTaskResponse
+from ark_mcp.providers.modelark.schemas import (
+    GenerationTaskListResponse,
+    GenerationTaskResponse,
+    parse_provider_time,
+)
 
 TASKS_PATH = "/contents/generations/tasks"
-
-
-def _parse_success_body(response: httpx.Response, operation: str) -> dict[str, Any]:
-    try:
-        return cast("dict[str, Any]", response.json())
-    except (json.JSONDecodeError, ValueError) as exc:
-        raise ProviderError(
-            NormalizedProviderError(
-                provider="modelark",
-                operation=operation,
-                http_status=response.status_code,
-                code="INVALID_RESPONSE",
-                message="ModelArk returned a non-JSON success response.",
-                request_id=ModelArkGateway.extract_request_id(response),
-                retryable=False,
-                ambiguous_completion=False,
-            )
-        ) from exc
 
 
 class GenerationTaskService:
@@ -46,7 +30,9 @@ class GenerationTaskService:
         log_debug("generation_get_task", task_id=task_id)
         response = await self._send("get_task", "GET", f"{TASKS_PATH}/{task_id}", side_effect=False)
         request_id = ModelArkGateway.extract_request_id(response)
-        parsed = GenerationTaskResponse.model_validate(_parse_success_body(response, "get_task"))
+        parsed = ModelArkGateway.parse_success(response, "get_task", GenerationTaskResponse)
+        if parsed.id != task_id:
+            raise ModelArkGateway.invalid_response(response, "get_task")
         log_debug(
             "generation_get_task_complete",
             task_id=task_id,
@@ -77,9 +63,7 @@ class GenerationTaskService:
             "list_tasks", "GET", TASKS_PATH, side_effect=False, params=params
         )
         request_id = ModelArkGateway.extract_request_id(response)
-        parsed = GenerationTaskListResponse.model_validate(
-            _parse_success_body(response, "list_tasks")
-        )
+        parsed = ModelArkGateway.parse_success(response, "list_tasks", GenerationTaskListResponse)
         log_debug(
             "generation_list_tasks_complete",
             page=page,
@@ -113,7 +97,11 @@ class GenerationTaskService:
         except httpx.ConnectError as exc:
             raise ModelArkGateway.normalize_connection_error(operation, exc) from exc
         except httpx.TransportError as exc:
-            raise ModelArkGateway.normalize_transport_error(operation, exc) from exc
+            if side_effect:
+                raise ModelArkGateway.ambiguous_transport_error(operation, exc) from exc
+            raise ModelArkGateway.normalize_transport_error(
+                operation, exc, side_effect=False
+            ) from exc
         if response.status_code >= 400:
             raise ModelArkGateway.normalize_error(response, operation)
         return response
@@ -124,11 +112,15 @@ class GenerationTaskService:
 
 def task_timestamp(raw: int | float | str | None) -> str:
     """Format a provider task timestamp (epoch seconds or ISO-8601) as ISO-8601."""
-    if raw is None:
-        return datetime.now(UTC).isoformat()
-    if isinstance(raw, (int, float)):
-        return datetime.fromtimestamp(raw, tz=UTC).isoformat()
-    return str(raw)
+    if isinstance(raw, str):
+        # Preserve the provider's ISO spelling. Normalize stringified Unix seconds.
+        try:
+            datetime.fromisoformat(raw)
+        except ValueError:
+            parsed = parse_provider_time(raw)
+            return parsed.isoformat() if parsed is not None else raw
+        return raw
+    return (parse_provider_time(raw) or datetime.now(UTC)).isoformat()
 
 
 def task_usage(task: GenerationTaskResponse) -> TaskUsage | None:

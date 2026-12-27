@@ -17,15 +17,17 @@ class ModerationQueryLimiter:
     def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
         self._lock = asyncio.Lock()
-        self._requests: deque[float] = deque()
+        self._expiries: deque[float] = deque()
 
     async def try_reserve(self) -> float:
         """Return zero on admission, otherwise seconds until quota is available."""
         async with self._lock:
             now = self._clock()
-            while self._requests and self._requests[0] <= now - 60.0:
-                self._requests.popleft()
-            if len(self._requests) >= 10:
-                return self._requests[0] + 60.0 - now
-            self._requests.append(now)
+            # Compare and compute delays from the same deadline. Subtracting
+            # 60 from now can round down and return zero without a reservation.
+            while self._expiries and self._expiries[0] <= now:
+                self._expiries.popleft()
+            if len(self._expiries) >= 10:
+                return self._expiries[0] - now
+            self._expiries.append(now + 60.0)
             return 0.0

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from functools import wraps
 from inspect import signature
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from fastmcp import Context
 from fastmcp.exceptions import NotFoundError, ToolError
@@ -20,6 +22,7 @@ from fastmcp_tasks.handlers import tasks_cancel
 from mcp.shared.exceptions import MCPError
 from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 
+from ark_mcp.observability.logger import warning as log_warning
 from ark_mcp.runtime import get_principal, get_runtime
 from ark_mcp.security.task_admission import admit_background_task
 
@@ -45,6 +48,10 @@ class TenantTasksExtension(TasksExtension):
 
     def __init__(self, settings: Settings) -> None:
         super().__init__()
+        # Docket workers sharing a URL and name can consume each other's jobs.
+        queue = self.docket_settings
+        if queue.url == "memory://" and "name" not in queue.model_fields_set:
+            queue.name = f"{queue.name}-{uuid4().hex}"
         if (
             settings.mcp_auth_mode.value != "local"
             and self.docket_settings.url.startswith(("redis://", "rediss://"))
@@ -109,9 +116,22 @@ async def enqueue_mcp_task(
         result = await create_task(target, arguments, context)
         try:
             await claim_mcp_task_owner(context, result.task_id, owner)
-        except PermissionError as exc:
-            await tasks_cancel(context.fastmcp, result.task_id)
-            raise ToolError("The background job could not be assigned to the caller.") from exc
+        except (Exception, asyncio.CancelledError) as exc:
+            # The job is already enqueued. Even a database outage must attempt
+            # cleanup, and a failed cancellation must not expose backend errors.
+            try:
+                await tasks_cancel(context.fastmcp, result.task_id)
+            except Exception as cleanup_error:
+                log_warning(
+                    "unassigned_task_cancel_failed", error_type=type(cleanup_error).__name__
+                )
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            log_warning("task_assignment_failed", error_type=type(exc).__name__)
+            raise ToolError(
+                "The background job could not be assigned to the caller. "
+                "It may have started. Do not automatically resubmit."
+            ) from None
         return result
 
     return await admit_background_task(context, arguments, enqueue)
@@ -125,8 +145,10 @@ async def claim_mcp_task_owner(
     """Atomically claim and verify an MCP task for the application principal."""
     resolved_owner = owner or get_principal(context)
     store = get_runtime(context).ownership_store
-    await store.claim("mcp", task_id, resolved_owner)
-    await store.require_owner("mcp", task_id, resolved_owner)
+    # A successful insert establishes ownership atomically. Only conflicts
+    # need a second lookup to distinguish a repeated claim from a different owner.
+    if not await store.claim("mcp", task_id, resolved_owner):
+        await store.require_owner("mcp", task_id, resolved_owner)
 
 
 async def require_mcp_task_owner(context: Context, task_id: str) -> None:

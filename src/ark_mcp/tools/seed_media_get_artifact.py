@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from ark_mcp.domain.artifacts import MediaType
 from ark_mcp.observability.logger import info as log_info
 from ark_mcp.runtime import get_principal, get_runtime
+from ark_mcp.tools._catalog import tool_annotations
 from ark_mcp.tools._task_execution import context_log
 
 
@@ -69,13 +70,9 @@ async def seed_media_get_artifact(
         mime_type=stored.mime_type,
         sha256=sha256,
         bytes=len(stored.data),
+        expires_at=stored.expires_at,
         data=b64_data,
     )
 
 
-TOOL_ANNOTATIONS = {
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": False,
-}
+TOOL_ANNOTATIONS = tool_annotations(read_only=True, idempotent=True, open_world=False)

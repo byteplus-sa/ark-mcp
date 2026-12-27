@@ -13,6 +13,7 @@ from ark_mcp.observability.logger import info as log_info
 from ark_mcp.providers.modelark.assets import AssetService
 from ark_mcp.tools._asset_models import VerificationResultInput, VerificationResultOutput
 from ark_mcp.tools._asset_shared import asset_call
+from ark_mcp.tools._catalog import tool_annotations
 from ark_mcp.tools._errors import provider_error_result
 
 # GetVisualValidateResult is limited to 3 QPS per account; poll gently.
@@ -40,7 +41,7 @@ async def ark_asset_verification_result(
                 last_error = None
             except ProviderError as exc:
                 group_id, last_error = None, exc
-                if exc.error.http_status in {401, 403}:
+                if exc.error.http_status in {401, 403} or exc.code == "INVALID_RESPONSE":
                     return None, exc
             if group_id or time.monotonic() + _POLL_INTERVAL_SECONDS > deadline:
                 return group_id, last_error
@@ -56,6 +57,7 @@ async def ark_asset_verification_result(
         )
     if error is not None and (
         error.error.http_status in {401, 403}
+        or error.code == "INVALID_RESPONSE"
         or (input.wait_seconds == 0 and error.error.http_status != 404)
     ):
         return provider_error_result(error)
@@ -70,9 +72,4 @@ async def ark_asset_verification_result(
     )
 
 
-TOOL_ANNOTATIONS = {
-    "readOnlyHint": True,
-    "destructiveHint": False,
-    "idempotentHint": True,
-    "openWorldHint": True,
-}
+TOOL_ANNOTATIONS = tool_annotations(read_only=True, idempotent=True)

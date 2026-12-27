@@ -102,9 +102,9 @@ batch_deadline = waves × per_variation
 so their deadline omits the download term.
 
 A variation that hits the batch deadline, or whose output could not be
-stored, records where it stopped in `error.phase` (ordinary provider errors
-leave `phase` null and keep their provider `code`, `retryable`, and
-`ambiguous_completion`):
+stored, records where it stopped in `error.phase`. Ordinary provider errors
+leave `phase` null and keep their provider code. When `ambiguous_completion`
+is true, `retryable` is false even for a transient provider failure.
 
 | `phase` | Meaning | Typical code | Retry? |
 |---|---|---|---|

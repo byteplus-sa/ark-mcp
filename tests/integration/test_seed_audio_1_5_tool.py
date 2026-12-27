@@ -8,6 +8,7 @@ import io
 import json
 import struct
 import wave
+from itertools import product
 from typing import Any
 
 import httpx
@@ -99,6 +100,17 @@ def test_modelark_reference_wav_requires_two_seconds() -> None:
     with pytest.raises(ValidationError, match="duration"):
         SeedAudioGenerateInput.model_validate({"model": MODEL, **arguments})
     assert SeedAudioGenerateInput.model_validate(arguments).audio_references
+
+
+@pytest.mark.parametrize("field", ["audio_references", "image_reference"])
+def test_modelark_audio_rejects_asset_references_in_any_case(field: str) -> None:
+    for letters in product(*zip("asset", "ASSET", strict=True)):
+        reference = {"kind": "url", "url": f"{''.join(letters)}://asset-1"}
+        value = [reference] if field == "audio_references" else reference
+        with pytest.raises(ValidationError, match="HTTPS URL or Base64"):
+            SeedAudioGenerateInput.model_validate(
+                {"model": MODEL, "text_prompt": PROMPT, field: value}
+            )
 
 
 @respx.mock
@@ -359,8 +371,12 @@ async def test_separation_returns_every_track_in_provider_order(fake_ctx: FakeCo
     ]
 
 
+@pytest.mark.parametrize("source_language", [None, "en", "zh"])
+@pytest.mark.parametrize("scripted", [False, True])
 @respx.mock
-async def test_dubbing_sends_only_video_and_returns_requested_video(fake_ctx: FakeContext) -> None:
+async def test_dubbing_sends_only_video_and_returns_requested_video(
+    fake_ctx: FakeContext, source_language: str | None, scripted: bool
+) -> None:
     video_output = "https://output.example.volces.com/dubbed.mp4"
     subtitles = [
         {"format": "srt", "url": "https://output.example.volces.com/fr.srt"},
@@ -383,19 +399,24 @@ async def test_dubbing_sends_only_video_and_returns_requested_video(fake_ctx: Fa
         "subtitles_source.srt",
         "subtitles_source.jsonl",
     ]
-    dubbing_config = {
-        "source_language": "en",
+    dubbing_config: dict[str, Any] = {
         "target_language": "fr",
-        "custom_subtitle": {"format": "srt", "url": "https://media.example.com/target.srt"},
         "dialogue_enhancement": "medium",
     }
+    if scripted:
+        dubbing_config["custom_subtitle"] = {
+            "format": "srt",
+            "url": "https://media.example.com/target.srt",
+        }
+    else:
+        dubbing_config["glossaries"] = [{"source": "lantern", "target": "lanterne"}]
 
     result = await seed_audio_generate(
         SeedAudioGenerateInput.model_validate(
             {
                 "model": MODEL,
                 "dubbing_video": VIDEO_URL,
-                "dubbing_config": dubbing_config,
+                "dubbing_config": {**dubbing_config, "source_language": source_language},
                 "include": include,
                 "persist": False,
             }
@@ -408,6 +429,7 @@ async def test_dubbing_sends_only_video_and_returns_requested_video(fake_ctx: Fa
     assert body["content"] == [
         {"type": "video_url", "video_url": {"url": VIDEO_URL}, "role": "dubbing_video"}
     ]
+    assert "source_language" not in body["dubbing_config"]
     assert body["dubbing_config"] == dubbing_config
     assert body["include"] == include
     assert not isinstance(result, ToolResult)

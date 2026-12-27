@@ -140,8 +140,10 @@ provider call** unless noted:
 4. Registered task mode differs from the registry → "invalid execution policy".
 5. Argument names not accepted by the target signature, or FastMCP coercion
    and validation failure → error; no job is created.
-6. After enqueue, the job ID is claimed for the caller. **If the claim fails,
-   the new job is cancelled** and the call fails closed.
+6. After enqueue, the server claims the job ID for the caller. **If assignment
+   fails, the server attempts cancellation** and returns an error without a
+   usable job ID. Provider work might already have started. A failed cancellation
+   is logged without backend details. Clients must avoid automatic resubmission.
 
 The server never accepts a client-chosen job ID and **never retries a
 submission internally**. A timeout or disconnect is ambiguous: the job may

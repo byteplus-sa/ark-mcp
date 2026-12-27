@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -24,6 +25,7 @@ from ark_mcp.providers.modelark.schemas import (
     ChatCompletionProviderResponse,
 )
 from ark_mcp.providers.modelark.understanding import SeedUnderstandingService
+from ark_mcp.runtime import BudgetExceededError, BudgetLedger
 from ark_mcp.security.output_paths import OutputPathError
 from ark_mcp.tools.seed_audio_understand import (
     SeedAudioUnderstandInput,
@@ -100,6 +102,58 @@ def _capture_requests(
 
     monkeypatch.setattr(SeedUnderstandingService, "generate", mock_generate)
     return captured
+
+
+async def test_audio_budget_settles_each_json_retry_in_its_own_tier(
+    fake_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replies = []
+    for prompt, completion, audio, cached, hit, answer in (
+        (71, 75, 30, 0, None, "retry"),
+        (128_000, 20, 40, 20, 10, "retry"),
+        (128_001, 20, 40, 20, 10, "{}"),
+    ):
+        data = _response(answer)
+        details = {"audio_tokens": audio, "cached_tokens": cached}
+        if hit is not None:
+            details["audio_cached_tokens"] = hit
+        data["usage"].update(
+            prompt_tokens=prompt,
+            completion_tokens=completion,
+            total_tokens=prompt + completion,
+            prompt_tokens_details=details,
+        )
+        replies.append((ChatCompletionProviderResponse.model_validate(data), None))
+    monkeypatch.setattr(SeedUnderstandingService, "generate", AsyncMock(side_effect=replies))
+    ledger = fake_ctx.lifespan_context["runtime"].budget_ledger
+    commits = AsyncMock(wraps=ledger.commit)
+    monkeypatch.setattr(ledger, "commit", commits)
+
+    result = await seed_audio_understand(
+        SeedAudioUnderstandInput(
+            prompt="Transcribe",
+            audios=[{"kind": "url", "url": _AUDIO_URL}],
+            response_format=UnderstandingResponseFormat(type="json_object"),
+            json_retry=2,
+        ),
+        fake_ctx,
+    )
+
+    assert isinstance(result, SeedAudioUnderstandOutput)
+    assert result.attempts == 3
+    assert result.usage.model_dump() == {
+        "prompt_tokens": 256_072,
+        "completion_tokens": 115,
+        "total_tokens": 256_187,
+        "reasoning_tokens": 36,
+    }
+    # Each attempt includes reasoning once. Audio cache hits are a subset of
+    # both totals, and rounding occurs only after summing all five charges.
+    assert [call.kwargs["amount_usd"] for call in commits.await_args_list] == [
+        0.000273,
+        0.032148,
+        0.064297,
+    ]
 
 
 class TestBuildRequestAudio:
@@ -316,6 +370,39 @@ def _audio_parts(request: ChatCompletionProviderRequest) -> list[dict[str, Any]]
 
 
 class TestSeedAudioUnderstandFilesApi:
+    async def test_audio_budget_rechecks_unbounded_soundtrack_after_rejection(
+        self, fake_ctx: FakeContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        files = _FakeFiles()
+        files.install(monkeypatch)
+        calls = _capture_with_rejections(monkeypatch, [_rejection(_SIZE_REJECTION)])
+        runtime = fake_ctx.lifespan_context["runtime"]
+        original = runtime.budget_ledger
+        ledger = BudgetLedger(tmp_path / "budget.db", daily_limit_usd=0.26)
+        runtime.budget_ledger = ledger
+        try:
+            with pytest.raises(BudgetExceededError):
+                await seed_audio_understand(
+                    SeedAudioUnderstandInput(
+                        prompt="Transcribe",
+                        audios=[{"kind": "url", "url": "https://cdn.example.com/movie.mp4"}],
+                    ),
+                    fake_ctx,
+                )
+            assert len(calls) == 1
+            assert files.deleted == ["file-1"]
+            # A definite rejection and a refused retry must both leave the budget free.
+            result = await seed_audio_understand(
+                SeedAudioUnderstandInput(
+                    prompt="Transcribe", audios=[{"kind": "url", "url": _AUDIO_URL}]
+                ),
+                fake_ctx,
+            )
+            assert isinstance(result, SeedAudioUnderstandOutput)
+        finally:
+            runtime.budget_ledger = original
+            await ledger.close()
+
     async def test_invalid_output_path_does_not_upload(
         self, test_env: None, fake_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
     ) -> None:

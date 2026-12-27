@@ -25,7 +25,7 @@ Per-product behaviour of the create tools that the tool schemas do not spell out
 - **No per-variation timeout.** Queue wait never counts; one batch deadline bounds the call. A deadline or storage failure sets `error.phase`: `queued` (`QUEUE_TIMEOUT`, safe to retry), `generating` (may have completed, **do not retry blindly**), `persisting` (billed output not stored; the provider URL may still be in the result).
 - **`variation_prompts`** must have exactly `variations` entries and replaces `prompt` (and satisfies "prompt required").
 - **Local export:** image and audio variations need an `output_path` directory ending in `/`. Video variations are polled together with **one** `gen_task_get` call over all non-null `task_id`s.
-- **`dry_run: true`** (Seedance and Seedream only) validates the request and returns a preview with `estimated_cost_usd` without billing. The preview reduces media URLs to scheme and host and Base64 to its size. Seedream reports `price_source="catalog"` for a fresh cached image rate or `price_source="builtin"` for high-resolution list-price estimates and fallback estimates. Dry runs finish on the first `ark_job_get`. Remove `dry_run` to run the generation.
+- **`dry_run: true`** (Seedance and Seedream only) validates the request and returns a preview with `estimated_cost_usd` without billing. The preview reduces media URLs to scheme and host and Base64 to its size. Seedream reports `price_source="catalog"` when at least one fresh account rate contributed, or `price_source="builtin"` for public and fallback rates only. Draft and asset checks can still read provider records. Poll `ark_job_get` until the job finishes. Remove `dry_run` to run the generation.
 - **Runtime validation reports everything at once.** Per-model limits are checked from the capability registry before any provider call, and all violations come back in one error ending with `Call ark_list_models(kind=...) for per-model limits.` Fix them together.
 
 ## Seedance
@@ -43,21 +43,38 @@ Needs `BYTEPLUS_MODELARK_API_KEY`. Video is **asynchronous**: `seedance_create_t
   4–30 s and reject Draft.
 - **2.5**: up to 30 s single pass, including 4K through `resolution="4k"` on the same model; richer references, structured editing and native extension (`omni_reference_task_type`), `mov` output, Draft mode, audio-only input. No extra feature flag or model.
 - **2.5 Flash**: select `dreamina-seedance-2-5-flash-261115` on the same tool for
-  480p/720p reference/edit/extend generation, with up to 10 images,
-  5 videos and 5 audio clips. Draft is unavailable. It is included when bindings are empty; add it
+  480p/720p reference/edit/extend generation with up to 10 images, 5 videos and
+  5 audio references and no Draft. It is included when bindings are empty. Add it
   explicitly to custom binding lists as `seedance_2_5_flash`. Listing it is
-  not an account-activation check. Costs use the static 2.5 fallback, not a
-  token-based provider quote.
+  not an account-activation check. 2.5 Flash has its own token prices.
 - **2.0 family**: 4K on Standard, Fast/Mini for speed and cost, 15 s maximum, no Draft, no task types, no `output_format`, audio needs an image or video alongside it.
 
 Family limits (resolutions, durations, reference counts, Draft final resolution): [models-and-limits.md](models-and-limits.md).
 
+### Video pricing
+
+- `preview.estimated_cost_usd` covers all variations. For supported 2.0, 2.5
+  and 2.6 models without input video, specify a fixed `ratio`, `duration` and
+  `resolution` when allowed. A fresh account rate for the exact model,
+  resolution and input type takes priority over the
+  [Singapore list price](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/model-pricing.md).
+  2.6 Flash has a dedicated 480p rate. Do not assume the 720p rate or a discount.
+- Video references, missing or adaptive dimensions and custom endpoints can
+  return a flat estimate of $0.07 per 2.0 task or $0.35 per 2.5 or 2.6 task,
+  including Flash. This can understate spend, especially when an input video
+  triggers a token minimum.
+- Poll the actual task ID with `gen_task_get`. A successful result with valid
+  `usage.completion_tokens` and a saved rate updates the original UTC day's
+  reservation once. The [budget rules](https://byteplus-sa.github.io/ark-mcp/runtime/#seedance-pricing)
+  explain fixed overrides and fallbacks. Check the provider account for actual charges.
+
 ### Inputs and media rules
 
-- **At least one of `prompt`, `images`, `videos`, `audios`** is required (except with `draft_task_id`). Text-only input works on all families. Seedance 2.5 and 2.6 support audio-only input, including Flash.
+- **At least one of `prompt`, `variation_prompts`, `images`, `videos`, `audios`** is required (except with `draft_task_id`). Text-only input works on all families. Seedance 2.5 and 2.6 support audio-only input, including Flash.
 - **Media is URL-only for video.** Every video reference must be an HTTPS URL or `asset://<asset_id>`. Images and audio also accept inline Base64 (size- and MIME-checked), but prefer URLs; local files go through `media_upload` first ([understanding-media-assets.md](understanding-media-assets.md)).
 - **Private and link-local hosts are rejected** (SSRF policy); the URL must be publicly fetchable by the provider while the task is queued.
 - **`asset://<asset_id>`** references the private asset library and is the only way to use AIGC virtual portraits, verified real people, and copyright IP. The asset must be `Active`. When AK/SK are configured and `SEEDANCE_ASSET_PREFLIGHT` is on, the server checks references before submitting (dry runs included): `Processing` or `Failed` assets fail fast with `asset_not_active`; a not-found lookup does **not** block, because console-authorized and copyright IP assets belong to other accounts.
+- The input schema accepts an HTTPS or `asset://` string, a `{"url": ...}` object or an explicit URL object in `images`, `videos` and `audios`. Videos and audios have a fixed role.
 - **Frame inputs** require exactly one `first_frame` and allow at most one `last_frame`. Omit `omni_reference_task_type` and keep reference images, videos and audio out of frame-based requests. A bare URL or `{"url": "..."}` selects `reference_image`. To set the first frame, pass `{"url": "https://cdn.example.com/start.jpg", "role": "first_frame"}`.
 - **Prompt length:** schema max 32,000 characters; ModelArk recommends staying near 1,000 English words.
 
@@ -81,7 +98,7 @@ On 2.5 and 2.6, including Flash, `omni_reference_task_type` (`auto`, `reference`
 
 ### Draft mode (regular 2.5 only)
 
-Start with a 480p preview, then render the selected Draft at 1080p or 4K. Each step is billed separately. Static video cost previews do not account for resolution or duration.
+Start with a 480p preview, then render the selected Draft at 1080p or 4K. Each step is billed separately. A final without retained Draft input history uses the flat estimate.
 
 1. `draft: true` with `resolution` omitted or `480p`. Combine with `variations` for several candidates.
 2. Poll with `gen_task_get` until a Draft succeeds (`draft: true` in the result) and review it.
@@ -146,8 +163,12 @@ without alpha. It defaults to PNG even for ordinary generation.
 
 Use 5.5 size tiers `1K`, `1.5K`, `2K` (default), or positive `WIDTHxHEIGHT`
 with 921,600-8,294,400 pixels and width/height ratio 1/16-16, inclusive. For
-4K UHD, use `size="3840x2160"`. Above 4,624,220 requested pixels, preview
-and budget estimates use $0.079 per output plus $0.008 per input reference
+4K UHD, use `size="3840x2160"`. Preview every variation with its references.
+At list prices, 5.5 costs $0.020 for 1K or 1.5K and $0.035 for the default
+2K, plus $0.008 per reference. Pro costs $0.045 through 1.5K or $0.090 for
+2K, with the first reference free and $0.003 per additional reference.
+Matching account prices take priority. Above 4,624,220 requested pixels,
+5.5 always estimates $0.079 per output plus $0.008 per input reference
 per variation. [ModelArk pricing](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/model-pricing)
 Optional `safety_identifier` on 5.5/Pro must be a stable hashed user ID,
 1-64 non-space printable ASCII characters. Previews and logs redact it.
@@ -187,7 +208,10 @@ The following example selects Pro, which must be bound by the operator:
 - Use the bounded [review/edit workflow](workflows.md#seedream-generate-review-edit)
   before accepting text, counts or geometry; publishing previews are a separate check.
 - `output_path` (stdio local export) needs `persist=true` and **must be a directory ending in `/`** when `variations > 1` or `max_images > 1`.
-- `asset://` references are **not** accepted by Seedream natively: rejected unless `BYTEPLUS_MODELARK_ASSET_REFERENCE_MODE=resolve` (experimental; sends the asset's temporary download URL and only works for assets this account can look up).
+- On Seedream 4.0, 4.5 and 5.0 Lite, estimates prefer `T2ICompletion` for
+  text-only requests or `I2ICompletion` for edits, once per output. Missing
+  or malformed usage counters can be null even when images are available.
+- Seedream accepts `asset://` only with `BYTEPLUS_MODELARK_ASSET_REFERENCE_MODE=resolve` (experimental). The server must be able to look up the active image and sends its temporary URL.
 - Dry-run cost covers `variations x max_images` images.
 
 ## Seed Audio
@@ -203,6 +227,9 @@ For exact text or SSML with a selected `voice_id`, use Seed TTS below.
 The default model needs `BYTEPLUS_SEED_SPEECH_API_KEY`. It produces a
 full-scene clip (speech, ambience, music, effects) from a text prompt. The
 provider URL expires after 2 hours, so keep `persist=true` (default).
+For 1.0, choose `wav`, `mp3`, `pcm` or `ogg` in `output.format`. The artifact
+MIME type follows the requested encoding and defaults to WAV. Check each
+variation for an error if the provider returns no deliverable audio.
 
 - **References: one kind only.** `audio_references` (up to 3: `speaker` ID, `url`, or `base64`) steer voice or scene; `image_reference` gives visual context. **Passing both is rejected.**
 - **Base64 reference audio** is checked against the media limit (30 s by default for WAV) and the audio size cap before submission; prefer a URL for longer material.
@@ -215,6 +242,11 @@ provider URL expires after 2 hours, so keep `persist=true` (default).
 
 ### Seed Audio 1.5
 
+- Use HTTPS or Base64 for image and audio references. This model rejects
+  `asset://` even when the server enables experimental resolution for 1.0.
+- The server reserves an estimate and settles valid `billing_duration_seconds`
+  with the per-minute account rate at submission or the built-in operation
+  rate. Separation already includes all tracks in the billing duration.
 - For generation, start with `text_prompt`. Add up to six WAV or MP3
   `audio_references` and one optional `reference_video`, or a single
   `image_reference`. Reference audio accepts HTTPS URLs and Base64, with
@@ -223,11 +255,10 @@ provider URL expires after 2 hours, so keep `persist=true` (default).
   pass one 2-360 second WAV or MP3 in `separate_audio` as an HTTPS URL or a
   Base64 data URI. Use HTTPS for files near or above the 64 MiB request limit.
 - For translation and dubbing, supply `dubbing_video` and
-  `dubbing_config.target_language`, and omit `text_prompt`. Choose
-  `dubbing_config.glossaries` for translation terms or
-  `dubbing_config.custom_subtitle` to dub from a target-language SRT.
+  `dubbing_config.target_language`. See [video dubbing and pronunciation](#video-dubbing-and-pronunciation).
 - Use HTTPS for video URLs. Trusted local mode also accepts authorized
-  `tos://` video URLs.
+  `tos://` video URLs. On `403 AccessDenied`, check project authorization
+  or use a temporary HTTPS URL from `media_presign`.
 - `include` can request video and SRT or JSONL subtitles. Read `audio_tracks`
   and `video_artifact` for media, and `subtitles` and `subtitles_source` for
   the temporary subtitle URLs. Keep `persist=true` to store audio and video.
@@ -235,6 +266,28 @@ provider URL expires after 2 hours, so keep `persist=true` (default).
   For stdio local export, set `output_path` to a directory ending in `/`.
 - Use one generation per job. For `output.format="ogg_opus"`, omit the
   sample rate or use 48000 Hz.
+
+#### Video dubbing and pronunciation
+
+Supply `dubbing_video` and `dubbing_config.target_language` (for example, `fil`
+for Filipino). The dubbing request omits `text_prompt` and generation references.
+The generation operation accepts free-text pronunciation cues in `text_prompt`.
+Check that the source contains dialogue and the audio and video durations
+differ by at most 500 ms.
+
+- **Automatic dubbing.** Send the original video with its dialogue audio and
+  omit `custom_subtitle`. The service recognizes the source speech and uses
+  it to create the target-language dialogue. Omit `source_language`.
+  ModelArk detects English or Chinese speech automatically. The server accepts
+  the older `en` and `zh` values but omits them from provider requests.
+  Optional `glossaries` guide the choice of translated words.
+- **Scripted dubbing.** Set `custom_subtitle` to `{"format":"srt","url":"<HTTPS URL>"}`
+  with a UTF-8 target-language SRT and cues up to 15 seconds. The SRT supplies
+  the intended words and timing and skips machine translation. Omit `glossaries`.
+
+Listen to the disputed words in the resulting dub to confirm pronunciation.
+Check wording with a transcript and compare voices by ear when voice continuity
+is part of the request.
 
 ## Seed TTS 3.0
 
@@ -274,15 +327,25 @@ uses service `seed_tts`, `kind="audio"` and `tts` limits.
   word times in **seconds**, and available `request_id`/`provider_log_id`.
   Never invent a duration or provider URL; alignment endpoints are not full
   audio duration, and `session_id` is not an idempotency guarantee.
-- **Billing:** published TTS 3.0 rate is USD 20/million characters,
-  including SSML/audio tags.
+- The TTS 3.0 estimate uses USD 20 per million billable characters,
+  including SSML and audio tags. Han ideographs count twice and other
+  code points count once. The input limit uses the original length.
 
 See the [Seed TTS 3.0 guide](https://byteplus-sa.github.io/ark-mcp/seed-tts/)
 for a job example, official sources, and verification details.
 
 ## OmniHuman
 
-Needs `BYTEPLUS_OMNIHUMAN_ENABLED=true` and `BYTEPLUS_CV_API_KEY` (a Vision AI key, separate from the ModelArk key); disabled by default. One portrait image plus one audio clip (plus an optional prompt) becomes a talking or performing avatar video.
+One portrait image and one audio clip, with an optional prompt, become a
+talking or performing avatar video. Disabled by default. Enable
+`BYTEPLUS_OMNIHUMAN_ENABLED=true` with either `BYTEPLUS_CV_API_KEY` or a
+dedicated `BYTEPLUS_CV_ACCESS_KEY` and `BYTEPLUS_CV_SECRET_KEY` pair. Temporary
+signing credentials need `BYTEPLUS_CV_SESSION_TOKEN`. Never mix modes or
+reuse ModelArk credentials. See [Vision AI setup](https://byteplus-sa.github.io/ark-mcp/api-keys/#byteplus-vision-ai-omnihuman).
+
+When a daily limit is set, each submission requires **$21** of available
+budget. Accepted or uncertain tasks keep this maximum duration estimate
+even for short clips. Actual billing can differ.
 
 - **`omnihuman_create_task` submits one task and is never retried automatically.** It returns `status="accepted"` and `task_id`; poll with `omnihuman_get_task` (cancel with `omnihuman_cancel_task`). Its poller defaults to persisting the finished video, because the provider URL lasts only about **one hour**; see [polling-and-artifacts.md](polling-and-artifacts.md).
 - **Sources:** `image` and `audio` are public HTTPS URLs or `seed-media://artifacts/<id>`. Image limits: common formats (jpeg, png, webp, bmp, tiff, gif, heic, heif), under 30 MB, aspect 0.4-2.5, each side 300-6000 px. Audio: wav or mp3, under 15 MB, 4-300 s. **The video length follows the audio.**

@@ -180,7 +180,12 @@ class FakeAssetApi:
             for asset in self.assets.values()
             if group_ids is None or asset.get("GroupId") in group_ids
         ]
-        return self._ok({"Items": items[: body.get("MaxResults", 100)], "NextToken": "next-1"})
+        return self._ok(
+            {
+                "Items": items[: body.get("MaxResults", 100)],
+                "NextToken": "next-1" if items else None,
+            }
+        )
 
     def _CreateVisualValidateSession(self, body: dict[str, Any]) -> httpx.Response:
         return self._ok(
@@ -738,3 +743,49 @@ async def test_seedream_resolve_mode_checks_asset_type(
             SeedreamGenerateInput(prompt="x", images=[{"kind": "url", "url": "asset://asset-v"}]),
             fake_ctx,
         )
+
+
+@pytest.mark.parametrize(
+    ("metadata", "error"),
+    [
+        ({"Id": "other", "AssetType": "Image"}, "asset_not_resolvable"),
+        ({"ProjectName": "other", "AssetType": "Image"}, "asset_not_resolvable"),
+        ({}, "asset_type_mismatch"),
+        ({"AssetType": "Image"}, None),
+    ],
+)
+async def test_resolved_preview_requires_matching_asset_in_configured_project(
+    asset_api: FakeAssetApi,
+    fake_ctx: FakeContext,
+    monkeypatch: pytest.MonkeyPatch,
+    metadata: dict[str, str],
+    error: str | None,
+) -> None:
+    from ark_mcp.config.env import get_settings
+
+    monkeypatch.setenv("BYTEPLUS_MODELARK_PROJECT_NAME", "test-project")
+    monkeypatch.setenv("BYTEPLUS_MODELARK_ASSET_REFERENCE_MODE", "resolve")
+    get_settings.cache_clear()
+    asset_api.assets["asset-1"] = {
+        "Id": "asset-1",
+        "Status": "Active",
+        "ProjectName": "test-project",
+        "URL": "https://media.example.com/private.png?sig=example",
+        **metadata,
+    }
+    request = SeedreamGenerateInput.model_validate(
+        {
+            "prompt": "Recolor",
+            "images": [{"kind": "url", "url": "AsSeT://asset-1"}],
+            "dry_run": True,
+        }
+    )
+    if error:
+        with pytest.raises(ValueError, match=error) as exc:
+            await seedream_generate_image(request, fake_ctx)
+        assert "private.png" not in str(exc.value)
+    else:
+        result = await seedream_generate_image(request, fake_ctx)
+        assert not isinstance(result, ToolResult) and result.preview
+        assert result.preview.requests[0]["image"] == "https://media.example.com"
+    assert asset_api.calls == [("GetAsset", {"Id": "asset-1", "ProjectName": "test-project"})]

@@ -4,7 +4,7 @@ type: spec
 status: draft
 horizon: current
 created: 2026-09-24
-updated: 2026-09-24
+updated: 2026-12-27
 tags: [byteplus, modelark, assets, openapi, seedance]
 source:
   - https://docs.byteplus.com/en/docs/ModelArk/2318271
@@ -13,6 +13,7 @@ source:
   - https://docs.byteplus.com/en/docs/ModelArk/1520757
   - https://docs.byteplus.com/en/docs/ModelArk/1541523
   - https://docs.byteplus.com/api/docs/byteplusvoice/seedaudio-01
+  - https://ai.byteplus.com/ark/region:ap-southeast-1/docs/create-asset-api.md
 related:
   - "[[PLAN_MODELARK_ASSET_LIBRARY]]"
   - "[[PLAN_MODELARK_ASSET_LIBRARY_VALIDATION]]"
@@ -23,12 +24,17 @@ related:
 
 ## Scope and evidence
 
-**This spec records the AIGC image path verified on 2026-09-24.** The raw
+**Verified AIGC paths include images, video and audio.** On 2026-09-24 the raw
 probe and a later live MCP run used temporary BytePlus STS credentials, a
 synthetic cartoon image, and the `default` ModelArk project. The exact test
 resources, prompt, and results are in
 [the validation runbook](../plans/PLAN_MODELARK_ASSET_LIBRARY_VALIDATION.md).
-The real-human and copyright-IP paths remain unverified.
+On 2026-12-27, a separate project in the same region used temporary STS
+credentials and one synthetic character's four-second MP4 and WAV. The
+session covered project-scoped uploads, activation, renaming, generation,
+deletion and missing-ID checks. The [CreateAsset contract](https://ai.byteplus.com/ark/region:ap-southeast-1/docs/create-asset-api.md)
+was checked on that date. Completed real-human verification and copyright-IP
+generation remain unverified.
 
 ## Authentication and routing
 
@@ -81,38 +87,37 @@ in durable documentation or logs.
 |---|---|---|
 | Seedance 2.5 | `content[].image_url.url = "asset://<asset-id>"` with `role = "reference_image"` | Task submission and generation succeeded. A four-second, 480p silent video retained the synthetic subject. |
 | Seedance 2.5 through MCP | `seedance_2_5_create_task` via `ark_job_submit`, then `seedance_get_task` | Task succeeded with an Active AIGC asset. A second background job persisted the video; a fresh MCP process reopened it with matching SHA-256 and a readable 4.042-second, 480 × 854 video stream. |
+| Seedance 2.0 through MCP | `seedance_create_task` with one bare `asset://` string each in `videos` and `audios` | Both preflight reads passed. A four-second 480p request completed. `gen_task_get` persisted a 640 × 640 video with audio. Both streams decoded. |
+| Seedance 2.5 and Flash | Same video and audio strings with `dry_run=true` | Both previews preserved the references and checked both assets. No final render tested for this pair on these models. |
 | Seedream 5.0 Pro | `image = "asset://<asset-id>"` | HTTP 400 `InvalidParameter`: invalid URL in `image`. |
 | Seed Audio 1.0 | `references[].image_url = "asset://<asset-id>"` | HTTP 400, code `45001132`: unsupported `asset` protocol scheme. |
 
-**Seedream and Seed Audio require another reference route.** A
-resolve-to-temporary-URL mode is an implementation option in
-[the feature plan](../plans/PLAN_MODELARK_ASSET_LIBRARY.md), but its use
-with verified real-human or copyright assets needs written provider
-confirmation.
+**URL resolution worked for synthetic assets.** With
+`BYTEPLUS_MODELARK_ASSET_REFERENCE_MODE=resolve`, Seedream 5.5 edited an
+image, and Seed Audio 1.0 generated clips from an image and from an audio
+asset in separate requests. Rights for real-human or copyright assets
+still require provider confirmation.
 
 ## Unverified contract areas
 
-- Real-human verification session and face matching.
+- Real-human callback completion and face matching.
 - Copyright-IP management or discovery through OpenAPI.
 - Quota, project-mismatch, and face-mismatch error codes.
-- Native `asset://` behavior for video and audio references in Seedance.
 - `UpdateAssetGroup.Name`, additional `ListAssets` filters, sorting, and pagination.
-- Other regions, non-default projects, and long-lived BytePlus AK/SK.
+- Other regions and long-lived BytePlus AK/SK.
 - Resolve-to-URL rights and behavior for real-human and copyright assets.
 
 Do not infer these behaviors from the successful AIGC image probe.
 
-## Remaining server implementation mapping (not yet exercised live)
+## Verification sessions and error handling
 
-ark-mcp (`providers/modelark/assets.py`, `docs/assets.md`) also calls the
-following actions. Their request shapes come from the BytePlus guides or are
-inferred from the verified `Id` convention. Confirm them live before relying
-on them.
+The synthetic session exercised the following calls without submitting
+any biometric data or completing the callback.
 
 | Action | Request fields sent | Basis |
 |---|---|---|
-| `CreateVisualValidateSession` | `CallbackURL`, `ProjectName` → `BytedToken`, `H5Link` | Documented (real-human guide) |
-| `GetVisualValidateResult` | `BytedToken` (valid ~30 min), `ProjectName` → `GroupId` | Documented; the response while still pending is unknown |
+| `CreateVisualValidateSession` | `CallbackURL`, `ProjectName` → `BytedToken`, `H5Link` | Received a session link |
+| `GetVisualValidateResult` | `BytedToken`, `ProjectName` | MCP reported a pending result without a verified group |
 
 Server behavior tied to this contract:
 
@@ -122,6 +127,17 @@ Server behavior tied to this contract:
 - 429 and throttling codes are retryable. A 5xx on a mutating action
   (`Create*`, `Update*`, `Delete*`, `CreateVisualValidateSession`) is
   ambiguous and never retried automatically.
-- `asset://` is forwarded only to Seedance. For Seedream and Seed Audio the
+- A redirect or malformed success envelope leaves the mutation unresolved.
+  A valid update or delete may return only metadata with a request ID.
+  Verify the exact resource ID before retrying an uncertain mutation.
+- The HTTPS callback must have a host, a valid optional port and no embedded
+  credentials. Session creation must return an HTTPS link and a printable,
+  whitespace-free token usable by the result tool (8–512 characters).
+  An unusable response leaves session creation unresolved. An echoed token
+  cannot identify the verified asset group.
+- `asset://` is forwarded only to Seedance. For Seedream and Seed Audio 1.0 the
   server rejects it (`BYTEPLUS_MODELARK_ASSET_REFERENCE_MODE=off`) or
-  substitutes the `GetAsset` URL (`resolve`, experimental).
+  substitutes the `GetAsset` URL (`resolve`, experimental). The lookup uses
+  the configured project. The response must identify the requested asset,
+  have status `Active` and supply the requested media type. An explicit
+  conflicting project fails resolution. Seed Audio 1.5 rejects asset URIs.

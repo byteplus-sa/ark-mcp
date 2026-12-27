@@ -373,12 +373,20 @@ class TestSeedUnderstandTool:
         assert captured_request[0].thinking.type == "enabled"
         assert captured_request[0].reasoning_effort == "medium"
 
+    @pytest.mark.parametrize(("limit", "expected_attempts"), [(0.09, 1), (0.11, 2)])
     async def test_json_retry_keeps_answer_when_daily_budget_blocks_retry(
-        self, fake_ctx: FakeContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self,
+        fake_ctx: FakeContext,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        limit: float,
+        expected_attempts: int,
     ) -> None:
         runtime = fake_ctx.lifespan_context["runtime"]
         original_ledger = runtime.budget_ledger
-        ledger = BudgetLedger(tmp_path / "json-retry-budget.sqlite3", daily_limit_usd=0.11)
+        # A $0.017504 Turbo settlement plus the next ~$0.082 reservation
+        # exceeds $0.09 but fits within $0.11.
+        ledger = BudgetLedger(tmp_path / "json-retry-budget.sqlite3", daily_limit_usd=limit)
         runtime.budget_ledger = ledger
         calls: list[ChatCompletionProviderRequest] = []
 
@@ -386,6 +394,14 @@ class TestSeedUnderstandTool:
             service: SeedUnderstandingService, request: ChatCompletionProviderRequest
         ) -> tuple[ChatCompletionProviderResponse, str | None]:
             calls.append(request)
+            if len(calls) == 2:
+                return ChatCompletionProviderResponse.model_validate(
+                    {
+                        "id": "second-answer",
+                        "choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 32, "completion_tokens": 1, "total_tokens": 33},
+                    }
+                ), "second-request"
             return ChatCompletionProviderResponse.model_validate(
                 {
                     "id": "first-answer",
@@ -407,7 +423,14 @@ class TestSeedUnderstandTool:
                 fake_ctx,
             )
             assert isinstance(result, SeedUnderstandOutput)
-            assert len(calls) == result.attempts == 1
+            assert len(calls) == result.attempts == expected_attempts
+            if expected_attempts == 2:
+                assert result.completion_id == "second-answer"
+                assert result.request_id == "second-request"
+                assert result.usage.total_tokens == 7008 + 33
+                assert result.choices[0].parsed == {}
+                assert result.choices[0].schema_violation is None
+                return
             assert result.completion_id == "first-answer"
             assert result.request_id == "first-request"
             assert result.usage.total_tokens == 7008

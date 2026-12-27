@@ -29,7 +29,7 @@
     ]
   },
   "seedance_create_task": {
-    "selection": "Pass an exact configured ID as `model`, or omit it for `SEEDANCE_DEFAULT_MODEL`. With empty bindings, the server adds 2.5 Flash, 2.6 and 2.6 Flash alongside the selected default. For custom IDs, specify the matching family. See [family limits](/ark-mcp/models/#video-capabilities-videocapabilities).",
+    "selection": "Pass an exact configured ID as `model`, or omit it for `SEEDANCE_DEFAULT_MODEL`. With empty bindings, the server adds 2.5 Flash, 2.6 and 2.6 Flash alongside the selected default. For a custom default, set `SEEDANCE_MODEL_FAMILY` or specify its family in `SEEDANCE_MODEL_BINDINGS`. Regular 2.5 supports [4K generation and Draft finals](/ark-mcp/models/#video-capabilities-videocapabilities). For [cost estimates](/ark-mcp/runtime/#seedance-pricing), specify a fixed ratio and duration when allowed. Video references, adaptive settings and custom endpoints can produce a flat estimate that understates spend. Both 2.6 variants use token rates by resolution and video input. Poll with `gen_task_get` to update eligible reservations from completion tokens once.",
     "models": [
       {
         "name": "Seedance 2.5",
@@ -41,7 +41,7 @@
         "name": "Seedance 2.5 Flash",
         "id": "`dreamina-seedance-2-5-flash-261115`",
         "availability": "Added alongside the selected default when bindings are empty; explicit lists must add `seedance_2_5_flash`. Account activation required; discovery does not verify entitlement.",
-        "capabilities": "480p/720p; 4-30 s or auto; 10 images / 5 videos / 5 audios; audio-only references; structured edit/extend; MP4/MOV; no Draft. Static cost previews reuse the 2.5 fallback, not token pricing."
+        "capabilities": "480p/720p; 4-30 s or auto; 10 images / 5 videos / 5 audios; audio-only references; structured edit/extend; MP4/MOV; no Draft. 2.5 Flash uses its own token rates."
       },
       {
         "name": "Seedance 2.6",
@@ -53,7 +53,7 @@
         "name": "Seedance 2.6 Flash",
         "id": "`dreamina-seedance-2-6-flash-261215`",
         "availability": "Built in when bindings are empty. Use `seedance_2_6_flash` for explicit bindings.",
-        "capabilities": "480p/720p/1080p, 4–30 s or auto, no Draft. Up to 10 images / 5 videos / 5 audios. Supports audio-only input, structured edit/extend and MP4/MOV."
+        "capabilities": "480p/720p/1080p, 4–30 s or auto, no Draft. Up to 10 images / 5 videos / 5 audios. Supports audio-only input, structured edit/extend and MP4/MOV. 480p has a dedicated token rate."
       },
       {
         "name": "Seedance 2.0",
@@ -137,7 +137,7 @@
       {
         "name": "OmniHuman 2.0",
         "id": "`realman_avatar_picture_omni20_cv`",
-        "availability": "`BYTEPLUS_OMNIHUMAN_ENABLED=true` and `BYTEPLUS_CV_API_KEY`; disabled by default.",
+        "availability": "Disabled by default. Set `BYTEPLUS_OMNIHUMAN_ENABLED=true` with either `BYTEPLUS_CV_API_KEY` or dedicated [Vision AI signing credentials](/ark-mcp/api-keys/#byteplus-vision-ai-omnihuman).",
         "capabilities": "Image plus audio to talking-avatar video; asynchronous tasks polled with `omnihuman_get_task`."
       }
     ]

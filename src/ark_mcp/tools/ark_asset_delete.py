@@ -10,6 +10,7 @@ from ark_mcp.observability.logger import info as log_info
 from ark_mcp.providers.modelark.assets import AssetService
 from ark_mcp.tools._asset_models import AssetDeleteInput, AssetDeleteResult
 from ark_mcp.tools._asset_shared import asset_call, retrying
+from ark_mcp.tools._catalog import tool_annotations
 from ark_mcp.tools._errors import provider_error_result
 
 
@@ -43,10 +44,12 @@ async def _refuse_non_empty_group(
     service: AssetService, group_id: str, project_name: str | None
 ) -> None:
     group = await retrying(lambda: service.get_group(group_id, project_name))
-    assets, _ = await retrying(
+    if group.group_type not in {"AIGC", "LivenessFace"}:
+        raise ValueError("asset_group_scan_incomplete: Cannot verify this group's type.")
+    assets, next_token = await retrying(
         lambda: service.list_assets(
             group_ids=[group_id],
-            group_type=group.group_type or "AIGC",
+            group_type=group.group_type,
             statuses=None,
             name=None,
             max_results=1,
@@ -60,11 +63,8 @@ async def _refuse_non_empty_group(
             f"asset_group_not_empty: group {group_id} still holds assets, and deleting it would "
             "delete them too. Delete the assets first, or pass cascade=true."
         )
+    if next_token:
+        raise ValueError("asset_group_scan_incomplete: Cannot verify that this group is empty.")
 
 
-TOOL_ANNOTATIONS = {
-    "readOnlyHint": False,
-    "destructiveHint": True,
-    "idempotentHint": True,
-    "openWorldHint": True,
-}
+TOOL_ANNOTATIONS = tool_annotations(destructive=True, idempotent=True)

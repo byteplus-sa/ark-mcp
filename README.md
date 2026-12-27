@@ -38,13 +38,13 @@ products plus artifact access and an optional media upload helper:
 | **Seed Audio** | `seed_audio_generate` | Background-task full-scene audio generation. The default 1.0 uses Seed Speech. Select 1.5 explicitly for ModelArk media-guided generation, stem separation, and video translation or dubbing. [Inputs and examples](docs/tools.md#seed_audio_generate) |
 | **Seed TTS 3.0** | `seed_tts_generate` | Background-task text-to-speech with `dola-seed-tts-3.0`, required `voice_id`, and exactly one `text` or `ssml`; aggregates HTTP JSONL into a complete persisted audio artifact, not a live MCP audio stream. [Guide and verification limits](docs/seed-tts.md) |
 | **Seedream** | `seedream_generate_image` | One background-task image tool through ModelArk: [Seedream 5.5](https://byteplus-sa.github.io/ark-mcp/tool-reference/seedream-generate-image/#seedream-5-5) by default, generation/reference and point/box editing, native transparent PNGs, auto backgrounds, standard-only optimization, 1K/1.5K/2K presets and explicit sizes including 4K UHD (`3840x2160`), hashed safety IDs, provider image metadata, 1-10 variations and dry runs. Pro retains transparency-preserving edits; batches are Lite/4.x only. Layer decomposition/OCR are not exposed |
-| **Seedance** | `seedance_create_task` | Choose regular 2.5 (default), 2.5 Flash, [2.6 or 2.6 Flash](docs/configuration.md#seedance-26-and-26-flash) with `ark_list_models(kind='video')`. Legacy 2.0 is configurable. Regular 2.5 and 2.6 support 4K. Only regular 2.5 supports [480p Drafts with 1080p or 4K finals](docs/tools.md#draft-mode). Submit 1-5 variations through a background job or use `dry_run` for a free preview. Poll with `gen_task_get`. |
+| **Seedance** | `seedance_create_task` | Choose regular 2.5 (default), 2.5 Flash, [2.6 or 2.6 Flash](docs/configuration.md#seedance-26-and-26-flash) with `ark_list_models(kind='video')`. Legacy 2.0 is configurable. Regular 2.5 and 2.6 support 4K. Only regular 2.5 supports [480p Drafts with 1080p or 4K finals](docs/tools.md#draft-mode). Drafts last 14 days (7 for creation before 2026-10-28 10:00 UTC+8). Submit 1-5 variations through a background job or use `dry_run` for a free preview and [cost estimate](docs/runtime.md#seedance-pricing). Poll with `gen_task_get` to update eligible estimates from reported usage. |
 | **Generation tasks** | `gen_task_get`, `gen_task_list`, `gen_task_cancel_or_delete` | Seedance video task lifecycle: batched status checks (1-50 IDs) with provider-reported generation settings, derived queue timing and optionally background output persistence, cursor-paged listing of your own tasks, and guarded cancel/delete |
-| **OmniHuman 2.0** | `omnihuman_create_task`, `omnihuman_get_task`, `omnihuman_cancel_task` | Image + audio to talking-avatar video through BytePlus Vision AI; background-task submission, polling with durable video persistence, and queue cancel (gated by `BYTEPLUS_OMNIHUMAN_ENABLED` and `BYTEPLUS_CV_API_KEY`, disabled by default) |
+| **OmniHuman 2.0** | `omnihuman_create_task`, `omnihuman_get_task`, `omnihuman_cancel_task` | Image + audio to talking-avatar video through BytePlus Vision AI. Supports background submission, polling with durable video persistence and queue cancellation. Disabled by default. Requires the feature flag and [Vision AI credentials](docs/api-keys.md#byteplus-vision-ai-omnihuman). |
 | **Seed 2.1 Understanding** | `seed_understand` | Background-task video/image understanding and reasoning through ModelArk Chat Completions; always thinks, returns only the final answer, enforces JSON Schemas, and can save the answer to a local file |
 | **Seed Audio Understanding** | `seed_audio_understand` | Background-task audio understanding (transcription, translation, speaker/emotion analysis, summaries, Q&A) through ModelArk Chat Completions `input_audio`; model set by `SEED_AUDIO_UNDERSTANDING_MODEL` (default `seed-2-0-lite-260428`), same thinking, JSON Schema, and `save_to` controls as `seed_understand` |
-| **Speech-to-Text** | `speech_to_text` | Background-task audio transcription through Seed Speech ASR (HTTP) |
-| **Private Asset Library** | `ark_asset_group_ensure`, `ark_asset_group_list`, `ark_asset_create`, `ark_asset_list`, `ark_asset_update`, `ark_asset_verification_start`, `ark_asset_verification_result`, `ark_asset_delete` | Manage Seedance Advanced Creation Rights assets (virtual portraits, verified real people) with BytePlus AK/SK; reference them as `asset://<id>` in Seedance |
+| **Speech-to-Text** | `speech_to_text` | Seed Speech ASR accepts Base64, allowlisted provider or TOS HTTPS URLs and stdio file paths. Poll retries reuse the original submission. |
+| **Private Asset Library** | `ark_asset_group_ensure`, `ark_asset_group_list`, `ark_asset_create`, `ark_asset_list`, `ark_asset_update`, `ark_asset_verification_start`, `ark_asset_verification_result`, `ark_asset_delete` | Manage [Advanced Creation Rights assets](docs/assets.md) with BytePlus AK/SK. Liveness requires consent and an HTTPS callback without embedded credentials. Seedance accepts `asset://<id>` strings or URL objects in `images`, `videos` and `audios`. |
 | **Moderation lookup** (optional) | `ark_moderation_get` | Foreground-only block-reason lookup for existing provider records; default-off flag + AK/SK, account-wide trusted local access only, not shared-key HTTP. [Bounds and live-unverified status](docs/moderation.md) |
 | **Artifacts** | `seed_media_get_artifact`, `seed_media_export_artifact`, `seed_media_persist_url` | Retrieve persisted media inline by artifact ID, locate/copy it to a local path without Base64 round-trips, or durably persist a provider URL whose storage failed |
 | **Object storage** (optional) | `media_upload`, `media_presign` | Background-task upload of 1-50 Base64 or local-file media items to TOS or S3 with per-item results; foreground URL renewal for 1-100 object keys without re-uploading |
@@ -58,8 +58,10 @@ Key features:
   only, with a server-configured model. Seed TTS is a separate `kind="audio"`
   entry with `tts` limits and the `seed_tts` service.
 - **Cached account pricing** - with AK/SK configured, discovery includes fresh
-  catalog prices without making a provider call. Image and understanding cost
-  estimates use recognized catalog rates, with built-in fallbacks.
+  catalog prices without making a provider call. Image, understanding and
+  supported Seedance estimates use recognized catalog rates, with built-in fallbacks.
+  [Seed Audio 1.5](docs/runtime.md) keeps its duration estimate for admission
+  and uses the matching per-minute account rate to settle reported usage.
 - **Large audio inputs** - audio understanding supports Files API delivery for
   oversized URLs and video soundtracks, with temporary-upload cleanup.
 - **Organization self-hosting** - the [Compose kit](docs/self-hosting.md)
@@ -73,7 +75,7 @@ Key features:
   provider-key reads and approved, resumable MCP-only configuration sync.
 - **Durable artifacts** — generated media is persisted locally so MCP
   resources remain usable after known provider URL lifetimes (2h Seed Audio 1.0, 24h
-  ModelArk image/video, 1h OmniHuman video).
+  ModelArk image/video, about 1h for OmniHuman video).
   Seed TTS always persists the complete output and has no provider download URL.
 - **Storage fallbacks** — downloads are retried; if storage still fails,
   results preserve a provider URL or bounded inline bytes with
@@ -188,7 +190,7 @@ flowchart TB
   subgraph Providers["BytePlus"]
     MA["ModelArk gateway<br/>Bearer auth"]
     SS["Seed Speech gateway<br/>X-Api-Key"]
-    CV["Vision AI gateway<br/>Bearer auth"]
+    CV["Vision AI gateway<br/>Bearer or signed requests"]
   end
   Client <-->|"stdio / HTTP"| Tools
   Tools --> Domain
@@ -304,13 +306,20 @@ when their credentials are configured, `media_upload` and
 `media_presign` appear
 only when object storage credentials (TOS or S3) are configured, and
 `seed_audio_generate` uses `BYTEPLUS_SEED_SPEECH_API_KEY` for Seed Audio 1.0
-and `BYTEPLUS_MODELARK_API_KEY` for Seed Audio 1.5. `seed_tts_generate` and
+and `BYTEPLUS_MODELARK_API_KEY` for Seed Audio 1.5. Seed Audio 1.0 labels artifacts
+using [the requested encoding](docs/api-reference.md#audiooutputoptions), defaulting to WAV.
+For [Seed Audio 1.5 dubbing](docs/tools.md#seed-audio-15), provide the target
+language. ModelArk detects English or Chinese source speech automatically.
+
+`seed_tts_generate` and
 `speech_to_text` require `BYTEPLUS_SEED_SPEECH_API_KEY`. Seed TTS reuses
 `BYTEPLUS_SEED_AUDIO_BASE_URL` and `seed:audio:generate`; no new environment
 variable is needed.
 `omnihuman_create_task`, `omnihuman_get_task`, and `omnihuman_cancel_task`
-appear only when `BYTEPLUS_OMNIHUMAN_ENABLED=true` and `BYTEPLUS_CV_API_KEY`
-is set.
+require `BYTEPLUS_OMNIHUMAN_ENABLED=true` and either `BYTEPLUS_CV_API_KEY` or
+dedicated `BYTEPLUS_CV_ACCESS_KEY` and `BYTEPLUS_CV_SECRET_KEY`. Include
+`BYTEPLUS_CV_SESSION_TOKEN` for temporary signing credentials. The guided
+Terraform and Secret Manager workflows support only the Vision AI bearer key.
 `ark_moderation_get` additionally requires
 `BYTEPLUS_MODELARK_MODERATION_ENABLED=true` and complete ModelArk AK/SK.
 The `ark_list_models.services` entry `moderation` reports configuration, not
@@ -329,6 +338,10 @@ outright. A client with MCP task support can instead call the original tools as
 task-augmented requests and retrieve output through `tasks/get`. Both paths
 enqueue the same FastMCP Docket worker and preserve the same typed tool result,
 ownership, scope, concurrency, and replay safeguards.
+
+When a tool or variation reports `ambiguous_completion=True`, it also reports
+`retryable=False`. Check the task or request ID before resubmitting. A provider
+can accept a billable request even if the response fails.
 
 Both paths are tested in-process, over subprocess stdio, and over authenticated
 Streamable HTTP with the locked FastMCP 4.1.8 runtime. The ordinary path uses
@@ -452,7 +465,7 @@ ark-mcp/
 - [FastMCP v4](https://gofastmcp.com/) — MCP server framework
 - [httpx](https://www.python-httpx.org/) — async HTTP client
 - [Pydantic v2](https://docs.pydantic.dev/) — typed models and validation
-- [Pillow](https://pillow.readthedocs.io/) — bounded PNG/JPEG artifact inspection
+- [pyvips](https://libvips.github.io/pyvips/) and [pyvips-binary](https://pypi.org/project/pyvips-binary/) — bounded PNG/JPEG artifact inspection
 - [pydantic-settings](https://pydantic.dev/docs/validation/latest/concepts/pydantic_settings/) — environment configuration
 - [Starlette](https://www.starlette.io/) — HTTP middleware, body limits, and responses
 - [prometheus-client](https://github.com/prometheus/client_python) — `/metrics` and Prometheus exposition

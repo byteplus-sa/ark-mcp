@@ -145,11 +145,12 @@ class TestSpeechToTextAudioResolution:
         assert "Invalid media URL." in message
         assert "resolves to blocked" not in message
 
-    async def test_url_to_untrusted_host_is_rejected(self, stt_ctx: FakeContext) -> None:
+    @pytest.mark.parametrize("host", ["evil.example.com", "bucket.s3.ap-southeast-1.amazonaws.com"])
+    async def test_url_to_untrusted_host_is_rejected(self, stt_ctx: FakeContext, host: str) -> None:
         result = await speech_to_text(
             SpeechToTextInput(
                 audio=AsrAudioInput(
-                    audio_url="https://evil.example.com/audio.wav",
+                    audio_url=f"https://{host}/audio.wav",
                     audio_format="wav",
                 )
             ),

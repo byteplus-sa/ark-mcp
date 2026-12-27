@@ -11,8 +11,8 @@ Server as shipped today. For the original design rationale, see
 - **Dedicated provider gateways, one domain layer** — Seedance, Seedream, and
   Seed Audio 1.5 share the ModelArk host and Bearer auth. Seed Audio 1.0 and
   Seed TTS share a Seed Speech host and `X-Api-Key`. OmniHuman uses the
-  Vision AI host and its own Bearer key. Normalized adapters provide a common
-  tool surface.
+  Vision AI gateway with dedicated bearer or signing credentials. Normalized
+  adapters provide a common tool surface.
 - **Durable artifacts** — known provider media URLs expire (2h Seed Audio 1.0, 24h
   ModelArk image/video, 1h OmniHuman video). Outputs can be persisted to an
   artifact store and exposed as stable `seed-media://artifacts/{id}` MCP
@@ -31,7 +31,8 @@ Server as shipped today. For the original design rationale, see
 
 ```text
 src/ark_mcp/
-├── __main__.py            # entry point; truststore injection; transport wiring
+├── __init__.py            # system trust store and lazy server exports
+├── __main__.py            # entry point and transport wiring
 ├── server.py              # FastMCP factory; tool/resource/route registration
 ├── config/                # settings (env), model capability registry
 │   ├── env.py
@@ -47,7 +48,7 @@ src/ark_mcp/
 │   ├── retry.py
 │   ├── modelark/          # Seedream, Seedance, Seed Audio 1.5, understanding
 │   ├── seed_speech/       # Seed Audio 1.0 + Seed TTS
-│   └── vision_cv/         # Vision AI (Bearer; OmniHuman 2.0 submit/query/cancel)
+│   └── vision_cv/         # Vision AI (bearer or signed OmniHuman 2.0 requests)
 ├── runtime.py             # lifespan-owned services (limiter, budget, ownership)
 ├── artifacts/             # durable artifact store (filesystem backend)
 │   ├── store.py           # ArtifactStore protocol
@@ -66,7 +67,7 @@ flowchart LR
     Domain --> Gateway["Provider gateways\n(providers/)"]
     Gateway -->|"Bearer auth"| ModelArk["ModelArk\nSeedream + Seedance + Seed Audio 1.5"]
     Gateway -->|"X-Api-Key"| SeedSpeech["Seed Speech\nSeed Audio 1.0 + Seed TTS"]
-    Gateway -->|"Bearer auth"| VisionCv["Vision AI\nOmniHuman 2.0"]
+    Gateway -->|"Bearer or signed requests"| VisionCv["Vision AI\nOmniHuman 2.0"]
     Gateway -->|"AK/SK V4 signing"| OpenApi["ModelArk OpenAPI\nassets + moderation lookup"]
     Server -.durable.-> Store["Artifact store\n(filesystem)"]
     Server -.state.-> Runtime["Runtime services\n(runtime.py)"]
@@ -81,11 +82,11 @@ flowchart LR
   `seed:audio:generate` scope. Its required background job aggregates HTTP
   JSONL into a full persisted artifact; it is not a live MCP audio stream or
   a provider task polled through `gen_task_get`. See [Seed TTS 3.0](seed-tts.md).
-- **Vision AI gateway** (`providers/vision_cv/`) — serves the `omnihuman_*` tools
-  through the common v3 task API (`submit_task_v2`, `get_result_v2`,
-  `cancel_task`). It uses Bearer auth (`BYTEPLUS_CV_API_KEY`), defaults to
-  `https://openapi.cv.bytepluses.com`, and treats `code == 10000` in the
-  response body as the only success signal.
+- **Vision AI gateway** (`providers/vision_cv/`) serves `omnihuman_*` using
+  [dedicated credentials](api-keys.md#byteplus-vision-ai-omnihuman). Bearer
+  calls use the common v3 task API at `https://openapi.cv.bytepluses.com`
+  by default. Signed calls always use `https://cv.byteplusapi.com`. Both
+  modes require `code == 10000` for success and never switch authentication on failure.
 - **ModelArk OpenAPI** (`providers/modelark/openapi.py`) — signed AK/SK control
   plane for assets and opt-in `ark_moderation_get`. Moderation is account-wide
   trusted stdio/local-mode loopback only, foreground-only, with one request,

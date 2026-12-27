@@ -68,7 +68,7 @@ Understanding and transcription are provider operations, not free setup tests.
 
 | Task | Tool | Requirements |
 | --- | --- | --- |
-| Image + audio to avatar video | [omnihuman_create_task](/ark-mcp/tool-reference/omnihuman-create-task/) | Vision AI key and `BYTEPLUS_OMNIHUMAN_ENABLED=true` |
+| Image + audio to avatar video | [omnihuman_create_task](/ark-mcp/tool-reference/omnihuman-create-task/) | [Vision AI bearer or signing credentials](api-keys.md#byteplus-vision-ai-omnihuman) and `BYTEPLUS_OMNIHUMAN_ENABLED=true` |
 | Poll/cancel avatars | [omnihuman_get_task](/ark-mcp/tool-reference/omnihuman-get-task/), [omnihuman_cancel_task](/ark-mcp/tool-reference/omnihuman-cancel-task/) | Vision AI credentials and gate |
 
 OmniHuman has its own poller and cancel tool. Avatars are disabled by default.

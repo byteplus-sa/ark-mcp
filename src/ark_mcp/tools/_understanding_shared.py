@@ -14,21 +14,29 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any, Literal
 
 from fastmcp import Context
 from fastmcp.tools import ToolResult
 from jsonschema import Draft202012Validator
-from jsonschema.exceptions import SchemaError
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from jsonschema.exceptions import SchemaError, UnknownType
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, model_validator
+from referencing import Registry
+from referencing.exceptions import Unresolvable
+from referencing.jsonschema import DRAFT202012, SchemaRegistry
 
-from ark_mcp.config.env import Settings
+from ark_mcp.config.env import Settings, get_settings
 from ark_mcp.config.model_capabilities import UNDERSTANDING_CONTEXT_WINDOW_TOKENS
 from ark_mcp.domain.errors import ProviderError
 from ark_mcp.domain.models import SchemaViolation, UnderstandingChoice, UnderstandingUsage
 from ark_mcp.observability.logger import info as log_info
 from ark_mcp.observability.logger import warning as log_warning
-from ark_mcp.providers.modelark.schemas import ChatCompletionProviderResponse
+from ark_mcp.providers.modelark.pricing import get_price_book
+from ark_mcp.providers.modelark.schemas import (
+    ChatCompletionProviderResponse,
+    ChatPromptTokensDetails,
+)
 from ark_mcp.providers.modelark.understanding import SeedUnderstandingService
 from ark_mcp.providers.retry import RetryPolicy, call_with_retry
 from ark_mcp.runtime import BudgetExceededError, billed_provider_slot
@@ -37,9 +45,9 @@ from ark_mcp.security.output_paths import (
     validate_output_target,
     write_output_file,
 )
-from ark_mcp.tools._cost import estimate_cost, log_cost_estimate
 from ark_mcp.tools._errors import provider_error_result
 from ark_mcp.tools._task_execution import context_log
+from ark_mcp.tools._understanding_cost import LITE_MODEL, PURE_AUDIO_ESTIMATE, understanding_cost
 
 # Chat timeouts are safe to retry but are not auto-retried: a second full-length
 # thinking run would double latency and token cost. 429/5xx are still retried.
@@ -48,6 +56,33 @@ _UNDERSTANDING_RETRY_POLICY = RetryPolicy(retry_timeouts=False)
 _SUMMARY_CHARS = 2000
 _MAX_SCHEMA_BYTES = 64 * 1024
 _MAX_OUTPUT_TOKENS = 32_768
+_OFFLINE: SchemaRegistry = Registry()
+_JSON_ANSWER = TypeAdapter(JsonValue)
+SaveTarget = tuple[Path, list[Path]] | None
+
+
+def _check_references(schema: dict[str, Any]) -> None:
+    """Resolve only embedded schemas. Leave data inside const, examples, etc. alone."""
+    root = DRAFT202012.create_resource(schema)
+    pending = [(root, _OFFLINE.resolver_with_root(root))]
+    checked: set[int] = set()
+    while pending:
+        resource, resolver = pending.pop()
+        if isinstance(resource.contents, bool) or id(resource.contents) in checked:
+            continue
+        checked.add(id(resource.contents))
+        for keyword in ("$ref", "$dynamicRef"):
+            if keyword in resource.contents:
+                resolved = resolver.lookup(resource.contents[keyword])
+                if not isinstance(resolved.contents, (dict, bool)):
+                    raise ValueError("Schema reference must point to a schema.")
+                # A pointer may target a custom keyword outside ordinary subschemas.
+                if id(resolved.contents) not in checked:
+                    Draft202012Validator.check_schema(resolved.contents)
+                    pending.append(
+                        (DRAFT202012.create_resource(resolved.contents), resolved.resolver)
+                    )
+        pending.extend((child, resolver.in_subresource(child)) for child in resource.subresources())
 
 
 class UnderstandingJsonSchema(BaseModel):
@@ -89,10 +124,18 @@ class UnderstandingResponseFormat(BaseModel):
         if self.type == "json_schema":
             if self.json_schema is None:
                 raise ValueError("response_format.json_schema is required when type='json_schema'.")
-            if len(json.dumps(self.json_schema.schema_)) > _MAX_SCHEMA_BYTES:
-                raise ValueError("response_format.json_schema.schema must be at most 64 KB.")
+            schema = self.json_schema.schema_
             try:
-                Draft202012Validator.check_schema(self.json_schema.schema_)
+                if len(json.dumps(schema, allow_nan=False)) > _MAX_SCHEMA_BYTES:
+                    raise ValueError("response_format.json_schema.schema must be at most 64 KB.")
+                Draft202012Validator.check_schema(schema)
+                _check_references(schema)
+            except Unresolvable as exc:
+                raise ValueError(
+                    "Schema references must resolve within the supplied document."
+                ) from exc
+            except RecursionError as exc:
+                raise ValueError("The JSON schema is nested too deeply.") from exc
             except SchemaError as exc:
                 raise ValueError(
                     f"response_format.json_schema.schema is invalid: {exc.message}"
@@ -224,22 +267,36 @@ def _check_json(
     if response_format is None or response_format.type == "text":
         return None, None
     try:
-        value = json.loads(content)
-    except json.JSONDecodeError as exc:
+        value = _JSON_ANSWER.validate_json(content, strict=True)
+        # Pydantic accepts Infinity and NaN, which are invalid in saved JSON.
+        json.dumps(value, allow_nan=False, ensure_ascii=False)
+    except (ValueError, RecursionError):
         return None, SchemaViolation(
-            path="", message=f"Answer is not valid JSON: {exc.msg}", finish_reason=finish_reason
+            path="", message="Answer is not valid, serializable JSON.", finish_reason=finish_reason
         )
-    if not isinstance(value, (dict, list)):
+    if not isinstance(value, dict) and not (
+        response_format.type == "json_schema" and isinstance(value, list)
+    ):
         return None, SchemaViolation(
             path="",
-            message="Answer is JSON but not an object or array.",
+            message="Answer does not have the required JSON container type.",
             finish_reason=finish_reason,
         )
-    if response_format.type == "json_schema" and response_format.json_schema is not None:
-        validator = Draft202012Validator(response_format.json_schema.schema_)
-        error = next(iter(sorted(validator.iter_errors(value), key=lambda e: list(e.path))), None)
+    if response_format.json_schema is not None:
+        validator = Draft202012Validator(response_format.json_schema.schema_, registry=_OFFLINE)
+        try:
+            error = next(validator.iter_errors(value), None)
+        except (Unresolvable, UnknownType, RecursionError, ArithmeticError, ValueError, TypeError):
+            return None, SchemaViolation(
+                path="",
+                message="The schema could not be evaluated locally.",
+                finish_reason=finish_reason,
+            )
         if error is not None:
-            pointer = "".join(f"/{part}" for part in error.absolute_path)
+            pointer = "".join(
+                "/" + str(part).replace("~", "~0").replace("/", "~1")
+                for part in error.absolute_path
+            )
             return None, SchemaViolation(
                 path=pointer, message=error.message, finish_reason=finish_reason
             )
@@ -254,11 +311,27 @@ def _retry_prompt(prompt: str, violation: SchemaViolation) -> str:
     )
 
 
+async def prepare_understanding(
+    options: UnderstandingOptions, ctx: Context, message: str
+) -> tuple[Settings, SaveTarget]:
+    """Check credentials and the local target before an upload or paid completion."""
+    await context_log(ctx, "info", message)
+    await ctx.report_progress(progress=10, total=100)
+    settings = get_settings()
+    if not settings.has_understanding:
+        raise ValueError(
+            "BYTEPLUS_MODELARK_API_KEY is not configured. Set it in .env to enable understanding tools."
+        )
+    return settings, await validate_output_target(
+        options.save_to, ctx=ctx, settings=settings, kind="file", field="save_to"
+    )
+
+
 async def run_understanding[OutputT: SeedUnderstandOutput](
     options: UnderstandingOptions,
     ctx: Context,
     *,
-    settings: Settings,
+    save_target: SaveTarget,
     model_id: str,
     supports_thinking: bool,
     output_cls: type[OutputT],
@@ -269,30 +342,19 @@ async def run_understanding[OutputT: SeedUnderstandOutput](
         Callable[[ProviderError], Awaitable[list[dict[str, Any]] | None]] | None
     ) = None,
 ) -> OutputT | ToolResult:
-    """Validate save_to, run the billed completion loop, and shape the output.
-
-    Callers validate media and model capabilities first; this helper performs
-    no billable call until save_to has been validated.
+    """Run the billed completion loop after prepare_understanding preflight.
 
     ``audio_rejection_fallback`` is consulted once, when the first request is
     rejected. It returns replacement ``audio_parts`` to retry with (a rejected
     request is not billed), or None to report the original error.
     """
-    # Validate save_to before any billable call.
-    save_target = await validate_output_target(
-        options.save_to, ctx=ctx, settings=settings, kind="file", field="save_to"
-    )
-
     await ctx.report_progress(progress=30, total=100)
 
     response_format_payload = (
         options.response_format.provider_payload() if options.response_format else None
     )
     output_limit = options.max_tokens or _MAX_OUTPUT_TOKENS
-    has_media = bool(image_parts or video_parts or audio_parts)
     context_window = UNDERSTANDING_CONTEXT_WINDOW_TOKENS
-    # The provider tokenizes remote media after fetching it. For those calls,
-    # reserve the supported input envelope rather than pricing the URL as text.
     system_bytes = len((options.system or "").encode())
     schema_bytes = (
         len(json.dumps(response_format_payload, ensure_ascii=False).encode())
@@ -302,16 +364,13 @@ async def run_understanding[OutputT: SeedUnderstandOutput](
 
     service = SeedUnderstandingService()
     prompt = options.prompt
-    prompt_tokens = completion_tokens = total_tokens = 0
-    reasoning_tokens: int | None = None
+    usage = UnderstandingUsage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
     attempts = 0
     response: ChatCompletionProviderResponse | None = None
     request_id: str | None = None
-    checked: list[tuple[str, str, dict[str, Any] | list[Any] | None, SchemaViolation | None]] = []
-    fallback_used = False
+    choices: list[UnderstandingChoice] = []
     try:
         while True:
-            attempts += 1
             request = SeedUnderstandingService.build_request(
                 model=model_id,
                 prompt=prompt,
@@ -327,14 +386,39 @@ async def run_understanding[OutputT: SeedUnderstandOutput](
                 repetition_penalty=options.repetition_penalty,
                 response_format=response_format_payload,
             )
-            estimated_cost = log_cost_estimate(
+            # A rejected audio URL can become a video file on retry. Only pure
+            # audio has a documented duration bound. Other media keep the full
+            # context reservation because the provider tokenizes them remotely.
+            has_audio = bool(audio_parts or (model_id == LITE_MODEL and video_parts))
+            text_tokens = len(prompt.encode()) + system_bytes + schema_bytes + 128
+            estimated_details = None
+            if (
+                model_id == LITE_MODEL
+                and audio_parts
+                and not any(part["kind"] == "video_file_id" for part in audio_parts)
+            ):
+                estimated_prompt = min(context_window, text_tokens + PURE_AUDIO_ESTIMATE)
+                estimated_details = ChatPromptTokensDetails(audio_tokens=PURE_AUDIO_ESTIMATE)
+            elif image_parts or video_parts or audio_parts:
+                estimated_prompt = context_window
+            else:
+                estimated_prompt = min(context_window, text_tokens)
+            # Freeze the account price snapshot for this attempt, including settlement.
+            pricing = get_price_book().lookup(model_id)
+            estimated_cost, source = understanding_cost(
+                model_id,
+                pricing,
+                prompt=estimated_prompt,
+                completion=output_limit,
+                has_audio=has_audio,
+                details=estimated_details,
+            )
+            log_info(
+                "cost_estimate",
                 product="understanding",
                 variations=1,
-                prompt_tokens=context_window
-                if has_media
-                else min(context_window, len(prompt.encode()) + system_bytes + schema_bytes + 128),
-                max_tokens=output_limit,
-                model_id=model_id,
+                estimated_cost_usd=estimated_cost,
+                price_source=source,
             )
             await ctx.report_progress(progress=50, total=100)
             try:
@@ -349,40 +433,28 @@ async def run_understanding[OutputT: SeedUnderstandOutput](
                         policy=_UNDERSTANDING_RETRY_POLICY,
                     )
                     reported = attempt_response.usage
-                    if (
-                        reported is not None
-                        and {"prompt_tokens", "completion_tokens"} <= reported.model_fields_set
-                        and 0 < reported.prompt_tokens <= 2**53
-                        and 0 <= reported.completion_tokens <= 2**53
-                        and (
-                            "total_tokens" not in reported.model_fields_set
-                            or reported.total_tokens
-                            == reported.prompt_tokens + reported.completion_tokens
+                    if reported is not None and reported.has_reliable_totals:
+                        measured_cost, _ = understanding_cost(
+                            model_id,
+                            pricing,
+                            prompt=reported.prompt_tokens,
+                            completion=reported.completion_tokens,
+                            has_audio=has_audio,
+                            details=reported.prompt_tokens_details,
                         )
-                    ):
-                        record_cost(
-                            estimate_cost(
-                                product="understanding",
-                                variations=1,
-                                prompt_tokens=reported.prompt_tokens,
-                                max_tokens=reported.completion_tokens,
-                                model_id=model_id,
-                            )
-                        )
+                        record_cost(measured_cost)
                     response = attempt_response
             except BudgetExceededError:
-                if not checked:
+                if not choices:
                     raise
                 log_warning(
                     "understanding_retry_budget_exhausted_keeping_previous",
                     model=model_id,
-                    attempt=attempts,
+                    attempt=attempts + 1,
                 )
-                attempts -= 1
                 break
             except ProviderError as exc:
-                if audio_rejection_fallback is not None and not checked and not fallback_used:
-                    fallback_used = True
+                if audio_rejection_fallback is not None and not choices:
                     try:
                         replacement = await audio_rejection_fallback(exc)
                     except ProviderError as fallback_exc:
@@ -392,40 +464,50 @@ async def run_understanding[OutputT: SeedUnderstandOutput](
                         return provider_error_result(fallback_exc)
                     if replacement is not None:
                         audio_parts = replacement
-                        attempts -= 1
+                        audio_rejection_fallback = None
                         continue
                 await context_log(ctx, "error", f"Understanding failed: {exc.message}")
-                if checked:
+                if choices:
                     # A json_retry attempt failed, but the previous attempt was
                     # billed and produced an answer: keep it instead of losing it.
                     log_warning(
                         "understanding_retry_failed_keeping_previous",
                         model=model_id,
-                        attempt=attempts,
+                        attempt=attempts + 1,
                         code=exc.code,
                     )
-                    attempts -= 1
                     break
                 return provider_error_result(exc)
 
-            usage = SeedUnderstandingService.extract_usage(attempt_response)
-            prompt_tokens += usage.prompt_tokens
-            completion_tokens += usage.completion_tokens
-            total_tokens += usage.total_tokens
-            details = usage.completion_tokens_details
+            attempts += 1
+            measured = SeedUnderstandingService.extract_usage(attempt_response)
+            usage.prompt_tokens += measured.prompt_tokens
+            usage.completion_tokens += measured.completion_tokens
+            usage.total_tokens += measured.total_tokens
+            details = measured.completion_tokens_details
             if details is not None and details.reasoning_tokens is not None:
-                reasoning_tokens = (reasoning_tokens or 0) + details.reasoning_tokens
+                usage.reasoning_tokens = (usage.reasoning_tokens or 0) + details.reasoning_tokens
 
-            # Keep only the final answer; the reasoning trace is dropped here and
-            # never logged, persisted, saved, or returned.
-            checked = []
+            # Capture only the answer. Keep full text until save_to has succeeded.
+            choices = []
             for choice in attempt_response.choices:
                 content = choice.message.content or ""
                 finish_reason = choice.finish_reason or "stop"
                 parsed, violation = _check_json(content, finish_reason, options.response_format)
-                checked.append((content, finish_reason, parsed, violation))
+                # Preserve invalid provider surrogates as escapes for UTF-8 files and MCP.
+                if not content.isascii():
+                    content = content.encode("utf-8", "backslashreplace").decode()
+                choices.append(
+                    UnderstandingChoice(
+                        content=content,
+                        content_chars=len(content),
+                        parsed=parsed,
+                        schema_violation=violation,
+                        finish_reason=finish_reason,
+                    )
+                )
 
-            first_violation = checked[0][3] if checked else None
+            first_violation = choices[0].schema_violation if choices else None
             if (
                 first_violation is None
                 or first_violation.finish_reason == "length"
@@ -446,37 +528,11 @@ async def run_understanding[OutputT: SeedUnderstandOutput](
     if response is None:  # unreachable: the loop returns or raises before this
         raise RuntimeError("Understanding completed without a provider response.")
 
-    choices: list[UnderstandingChoice] = []
-    for content, finish_reason, parsed, violation in checked:
-        if violation is not None:
-            log_warning(
-                "understanding_schema_violation",
-                model=model_id,
-                path=violation.path,
-                finish_reason=finish_reason,
-            )
-        if options.return_content == "none":
-            inline = ""
-        elif options.return_content == "summary":
-            inline = content[:_SUMMARY_CHARS]
-        else:
-            inline = content
-        choices.append(
-            UnderstandingChoice(
-                content=inline,
-                content_chars=len(content),
-                content_truncated=len(inline) < len(content),
-                parsed=parsed,
-                schema_violation=violation,
-                finish_reason=finish_reason,
-            )
-        )
-
     saved_path: str | None = None
     saved_bytes: int | None = None
-    if save_target is not None and checked:
+    if save_target is not None and choices:
         target, roots = save_target
-        content, _finish, parsed, _violation = checked[0]
+        content, parsed = choices[0].content, choices[0].parsed
         payload = (
             json.dumps(parsed, indent=2, ensure_ascii=False) + "\n"
             if parsed is not None
@@ -489,13 +545,24 @@ async def run_understanding[OutputT: SeedUnderstandOutput](
         except (OutputPathError, OSError) as exc:
             # The completion was billed; keep the answer inline rather than failing.
             await context_log(ctx, "warning", f"save_to failed: {exc}")
-            if options.return_content != "full" and choices:
-                choices[0] = choices[0].model_copy(
-                    update={"content": content, "content_truncated": False}
-                )
         else:
             saved_path = str(outcome.path)
             saved_bytes = outcome.bytes
+
+    limit = {"none": 0, "summary": _SUMMARY_CHARS}.get(options.return_content)
+    for index, answer in enumerate(choices):
+        if answer.schema_violation:
+            log_warning(
+                "understanding_schema_violation",
+                model=model_id,
+                path=answer.schema_violation.path,
+                finish_reason=answer.finish_reason,
+            )
+        if index == 0 and save_target and saved_path is None:
+            continue  # A failed save must leave the full first answer available.
+        if limit is not None and answer.content_chars > limit:
+            answer.content = answer.content[:limit]
+            answer.content_truncated = True
 
     await ctx.report_progress(progress=100, total=100)
     log_info(
@@ -503,8 +570,8 @@ async def run_understanding[OutputT: SeedUnderstandOutput](
         model=model_id,
         choices=len(choices),
         attempts=attempts,
-        prompt_tokens=prompt_tokens,
-        completion_tokens=completion_tokens,
+        prompt_tokens=usage.prompt_tokens,
+        completion_tokens=usage.completion_tokens,
         request_id=request_id,
     )
 
@@ -512,12 +579,7 @@ async def run_understanding[OutputT: SeedUnderstandOutput](
         model=model_id,
         completion_id=SeedUnderstandingService.extract_completion_id(response),
         choices=choices,
-        usage=UnderstandingUsage(
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=total_tokens,
-            reasoning_tokens=reasoning_tokens,
-        ),
+        usage=usage,
         attempts=attempts,
         saved_path=saved_path,
         saved_bytes=saved_bytes,

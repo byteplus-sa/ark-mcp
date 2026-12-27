@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 
@@ -80,7 +79,6 @@ class TestSeedreamVariationsTool:
         self,
         test_env: None,
         fake_ctx: FakeContext,
-        temp_store: Any,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         img_b64 = base64.b64encode(b"fake-image").decode()
@@ -93,15 +91,14 @@ class TestSeedreamVariationsTool:
             },
         )
 
-        with patch("ark_mcp.artifacts.registry.get_artifact_store", return_value=temp_store):
-            result = await seedream_generate_image(
-                SeedreamGenerateInput(
-                    prompt="a red circle",
-                    variations=3,
-                    seed=42,
-                ),
-                fake_ctx,
-            )
+        result = await seedream_generate_image(
+            SeedreamGenerateInput(
+                prompt="a red circle",
+                variations=3,
+                seed=42,
+            ),
+            fake_ctx,
+        )
 
         assert isinstance(result, SeedreamGenerateOutput)
         assert result.summary.total == 3
@@ -117,7 +114,6 @@ class TestSeedreamVariationsTool:
         self,
         test_env: None,
         fake_ctx: FakeContext,
-        temp_store: Any,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         img_b64 = base64.b64encode(b"fake-image").decode()
@@ -139,15 +135,14 @@ class TestSeedreamVariationsTool:
             },
         )
 
-        with patch("ark_mcp.artifacts.registry.get_artifact_store", return_value=temp_store):
-            result = await seedream_generate_image(
-                SeedreamGenerateInput(
-                    prompt="test",
-                    variations=3,
-                    seed=10,
-                ),
-                fake_ctx,
-            )
+        result = await seedream_generate_image(
+            SeedreamGenerateInput(
+                prompt="test",
+                variations=3,
+                seed=10,
+            ),
+            fake_ctx,
+        )
 
         assert result.summary.succeeded == 2
         assert result.summary.failed == 1
@@ -158,7 +153,6 @@ class TestSeedreamVariationsTool:
         self,
         test_env: None,
         fake_ctx: FakeContext,
-        temp_store: Any,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         img_b64 = base64.b64encode(b"fake").decode()
@@ -169,14 +163,13 @@ class TestSeedreamVariationsTool:
             },
         )
 
-        with patch("ark_mcp.artifacts.registry.get_artifact_store", return_value=temp_store):
-            result = await seedream_generate_image(
-                SeedreamGenerateInput(
-                    variation_prompts=["prompt A", "prompt B"],
-                    variations=2,
-                ),
-                fake_ctx,
-            )
+        result = await seedream_generate_image(
+            SeedreamGenerateInput(
+                variation_prompts=["prompt A", "prompt B"],
+                variations=2,
+            ),
+            fake_ctx,
+        )
 
         assert result.summary.succeeded == 2
 
@@ -208,7 +201,6 @@ class TestSeedreamVariationsTool:
         self,
         test_env: None,
         fake_ctx: FakeContext,
-        temp_store: Any,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         img_b64 = base64.b64encode(b"fake").decode()
@@ -217,11 +209,10 @@ class TestSeedreamVariationsTool:
             {None: {"created": 1721400000, "data": [{"b64_json": img_b64}]}},
         )
 
-        with patch("ark_mcp.artifacts.registry.get_artifact_store", return_value=temp_store):
-            result = await seedream_generate_image(
-                SeedreamGenerateInput(prompt="test", variations=1),
-                fake_ctx,
-            )
+        result = await seedream_generate_image(
+            SeedreamGenerateInput(prompt="test", variations=1),
+            fake_ctx,
+        )
 
         assert result.summary is None
         assert len(result.artifacts) == 1
@@ -271,7 +262,6 @@ class TestSeedreamVariationsTool:
         self,
         test_env: None,
         fake_ctx: FakeContext,
-        temp_store: Any,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         img_b64 = base64.b64encode(b"fake").decode()
@@ -280,10 +270,9 @@ class TestSeedreamVariationsTool:
             {None: {"created": 1721400000, "data": [{"b64_json": img_b64}]}},
         )
 
-        with patch("ark_mcp.artifacts.registry.get_artifact_store", return_value=temp_store):
-            result = await seedream_generate_image(
-                SeedreamGenerateInput(prompt="test", variations=2, seed=None),
-                fake_ctx,
-            )
+        result = await seedream_generate_image(
+            SeedreamGenerateInput(prompt="test", variations=2, seed=None),
+            fake_ctx,
+        )
 
         assert all(r.seed is None for r in result.summary.variations)

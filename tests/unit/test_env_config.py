@@ -30,6 +30,19 @@ class TestValidate:
     def test_validate_passes_with_https_urls(self, clean_settings: None) -> None:
         validate()
 
+    def test_verification_callback_must_be_safe_at_startup(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        variable = "BYTEPLUS_MODELARK_ASSET_VERIFY_CALLBACK_URL"
+        for host in ("private-marker@redirect.example", "redirect.example:65536", "[broken"):
+            monkeypatch.setenv(variable, f"https://{host}/callback")
+            with pytest.raises(ValidationError, match=variable) as exc:
+                Settings(_env_file=None)
+            assert host not in str(exc.value)
+        valid = "https://redirect.example:8443/callback?next=%2Fok"
+        monkeypatch.setenv(variable, valid)
+        assert Settings(_env_file=None).modelark_asset_verify_callback_url == valid
+
     def test_validate_passes_with_default_urls(self, monkeypatch: pytest.MonkeyPatch) -> None:
         get_settings.cache_clear()
         monkeypatch.delenv("BYTEPLUS_MODELARK_BASE_URL", raising=False)

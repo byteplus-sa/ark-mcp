@@ -7,9 +7,41 @@ separate Pydantic models so vendor field changes do not leak through.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    Field,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+)
+
+
+def parse_provider_time(raw: int | float | str | None) -> datetime | None:
+    """Parse optional provider times defensively, including stringified epoch seconds."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, str):
+        try:
+            parsed = datetime.fromisoformat(raw)
+        except ValueError:
+            pass  # It may still be an epoch string.
+        else:
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+    try:
+        return datetime.fromtimestamp(float(raw), tz=UTC)
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
+def data_uri_prefix(item: dict[str, Any], *, audio: bool = False) -> str:
+    """Use the same default MIME for omitted and explicitly null MIME types."""
+    mime = item.get("mime_type") or ("audio/mpeg" if audio else "image/png")
+    return f"data:{mime};base64,"
+
 
 # ---------------------------------------------------------------------------
 # Seedream image generation
@@ -55,19 +87,17 @@ class SeedreamProviderResponse(BaseModel):
     usage: dict[str, Any] | None = None
     safety_identifier: str | None = None
 
-
-class SeedreamItemErrorData(BaseModel):
-    """Error for a single failed image in a Seedream batch."""
-
-    index: int | None = None
-    code: str | None = None
-    message: str = ""
-
-
-class SeedreamProviderErrorResponse(BaseModel):
-    """Error response shape from the Seedream API."""
-
-    error: SeedreamItemErrorData = Field(default_factory=SeedreamItemErrorData)
+    @field_validator("usage", mode="before")
+    @classmethod
+    def _optional_usage(cls, value: object, info: ValidationInfo) -> object:
+        # Discard malformed metadata only when there is an image to recover.
+        if (
+            value is not None
+            and not isinstance(value, dict)
+            and any(item.url or item.b64_json for item in info.data.get("data", ()))
+        ):
+            return None
+        return value
 
 
 # ---------------------------------------------------------------------------
@@ -112,14 +142,7 @@ class SeedanceCreateProviderRequest(BaseModel):
 class SeedanceCreateProviderResponse(BaseModel):
     """Response from ``POST /contents/generations/tasks``."""
 
-    id: str
-
-
-class SeedanceVideoUrl(BaseModel):
-    """Video output in a Seedance task response."""
-
-    url: str
-    duration: str | None = None
+    id: str = Field(min_length=1)
 
 
 class GenerationTaskUsage(BaseModel):
@@ -129,23 +152,13 @@ class GenerationTaskUsage(BaseModel):
     prompt_tokens: int | None = None
     total_tokens: int | None = None
 
-
-class SeedanceGenerationConfig(BaseModel):
-    """Generation config echoed in a Seedance task response."""
-
-    resolution: str | None = None
-    ratio: str | None = None
-    duration: int | str | None = None
-    omni_reference_task_type: str | None = None
-    seed: int | None = None
-    camera_fixed: bool | None = None
-    watermark: bool | None = None
-    generate_audio: bool | None = None
-    return_last_frame: bool | None = None
-    service_tier: str | None = None
-    execution_expires_after: int | None = None
-    priority: int | None = None
-    safety_identifier: str | None = None
+    @property
+    def billable_tokens(self) -> int | None:
+        """Use a single completion count, never a conflicting or additive total."""
+        count = self.completion_tokens
+        if not count or self.total_tokens not in (None, count, count + (self.prompt_tokens or 0)):
+            return None
+        return count
 
 
 class GenerationTaskErrorDetail(BaseModel):
@@ -183,6 +196,19 @@ class GenerationTaskResponse(BaseModel):
     return_last_frame: bool | None = None
     draft: bool | None = None
     priority: int | None = None
+
+    @field_validator("usage", mode="before")
+    @classmethod
+    def _optional_usage(cls, value: object) -> GenerationTaskUsage | None:
+        # A malformed counter must neither hide a paid video nor discount its reservation.
+        if value is None:
+            return None
+        try:
+            usage = GenerationTaskUsage.model_validate(value, strict=True)
+        except ValidationError:
+            return None
+        counts = usage.completion_tokens, usage.prompt_tokens, usage.total_tokens
+        return usage if all(n is None or 0 <= n <= 2**53 for n in counts) else None
 
     @property
     def video_url(self) -> str | None:
@@ -267,6 +293,14 @@ class ChatCompletionTokensDetails(BaseModel):
     reasoning_tokens: int | None = None
 
 
+class ChatPromptTokensDetails(BaseModel):
+    """Audio and cache counts overlap and are both included in prompt_tokens."""
+
+    audio_tokens: int | None = None
+    cached_tokens: int = 0
+    audio_cached_tokens: int = 0
+
+
 class ChatUsage(BaseModel):
     """Token usage in a chat completion response."""
 
@@ -274,6 +308,28 @@ class ChatUsage(BaseModel):
     completion_tokens: int = 0
     total_tokens: int = 0
     completion_tokens_details: ChatCompletionTokensDetails | None = None
+    prompt_tokens_details: ChatPromptTokensDetails | None = None
+
+    @field_validator("prompt_tokens_details", mode="before")
+    @classmethod
+    def _optional_breakdown(cls, value: object) -> ChatPromptTokensDetails | None:
+        # Bad optional pricing metadata must not discard a completed, billed answer.
+        try:
+            return ChatPromptTokensDetails.model_validate(value, strict=True)
+        except ValidationError:
+            return None
+
+    @property
+    def has_reliable_totals(self) -> bool:
+        return (
+            {"prompt_tokens", "completion_tokens"} <= self.model_fields_set
+            and 0 < self.prompt_tokens <= 2**53
+            and 0 <= self.completion_tokens <= 2**53
+            and (
+                "total_tokens" not in self.model_fields_set
+                or self.total_tokens == self.prompt_tokens + self.completion_tokens
+            )
+        )
 
 
 class ChatChoiceMessage(BaseModel):

@@ -20,7 +20,7 @@ tool set.
 |---|---|---|---|
 | ModelArk | `BYTEPLUS_MODELARK_API_KEY` | `Authorization: Bearer <key>` | Seedream, Seedance, Seed Audio 1.5 and image/video/audio understanding |
 | Seed Speech | `BYTEPLUS_SEED_SPEECH_API_KEY` | `X-Api-Key: <key>` | Seed Audio 1.0, Seed TTS 3.0 (text-to-speech), Speech-to-Text (ASR) |
-| Vision AI (OmniHuman) | `BYTEPLUS_CV_API_KEY` | `Authorization: Bearer <key>` | `omnihuman_*` tools (also needs `BYTEPLUS_OMNIHUMAN_ENABLED=true`) |
+| [Vision AI (OmniHuman)](#byteplus-vision-ai-omnihuman) | `BYTEPLUS_CV_API_KEY` or a dedicated `BYTEPLUS_CV_ACCESS_KEY` and `BYTEPLUS_CV_SECRET_KEY` pair | Bearer or signed OpenAPI requests | `omnihuman_*` tools with `BYTEPLUS_OMNIHUMAN_ENABLED=true` |
 | ModelArk OpenAPI | `BYTEPLUS_MODELARK_ACCESS_KEY` + `BYTEPLUS_MODELARK_SECRET_KEY` (+ session token for STS) | AK/SK V4 signing | Asset tools, cached pricing, and opt-in `ark_moderation_get`; account-wide administration is local-only |
 | TOS | `TOS_ACCESS_KEY` + `TOS_SECRET_KEY` + `TOS_BUCKET` | AK/SK signing | `media_upload`, `media_presign` |
 | S3 | `S3_ACCESS_KEY` + `S3_SECRET_KEY` + `S3_BUCKET` | AK/SK signing | `media_upload`, `media_presign` |
@@ -142,18 +142,49 @@ not the credential.
 
 ## BytePlus Vision AI (OmniHuman)
 
-**Env vars:**
+**Enable OmniHuman 2.0 on the Vision AI account** and set
+`BYTEPLUS_OMNIHUMAN_ENABLED=true` on the server. Choose **one** credential
+set for submission, polling and cancellation. Registration verifies
+configuration only. It cannot establish account access.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `BYTEPLUS_CV_API_KEY` | empty | Vision AI Bearer key |
-| `BYTEPLUS_OMNIHUMAN_ENABLED` | `false` | Registers the `omnihuman_*` tools |
-| `BYTEPLUS_CV_BASE_URL` | `https://openapi.cv.bytepluses.com` | Vision AI base URL |
+| `BYTEPLUS_OMNIHUMAN_ENABLED` | `false` | Registers `omnihuman_*` when credentials are present |
+| `BYTEPLUS_CV_API_KEY` | empty | Vision AI bearer mode |
+| `BYTEPLUS_CV_BASE_URL` | `https://openapi.cv.bytepluses.com` | Bearer mode only |
+| `BYTEPLUS_CV_ACCESS_KEY` and `BYTEPLUS_CV_SECRET_KEY` | empty | Dedicated pair for signed requests |
+| `BYTEPLUS_CV_SESSION_TOKEN` | empty | Include the matching token for temporary signing credentials |
 
-Create the key under Access Key Management in the BytePlus console and make
-sure the account has OmniHuman 2.0 enabled. The same service also accepts
-AK/SK-signed requests on `cv.byteplusapi.com`; this server uses the API-key
-path only.
+For [bearer authentication](https://docs.byteplus.com/en/docs/byteplus-vision/api-key-usage-instructions),
+leave all three signing fields empty. For [signed OmniHuman requests](https://docs.byteplus.com/docs/en/byteplus-vision/omnihuman-2-0-video-generation.md),
+leave the bearer key empty. The server signs requests to `https://cv.byteplusapi.com`
+with service `cv`, region `ap-singapore-1` and version `2024-06-06`. Restrict
+the credentials to the required actions `CVSync2AsyncSubmitTask`,
+`CVSync2AsyncGetResult` and `CVCancelTask`.
+
+Mixed modes, incomplete pairs and a session token without a pair fail
+configuration validation, even when the feature is off. The server never
+switches modes on failure or borrows ModelArk, storage or deployment keys.
+The [guided Terraform deployment](byteplus-terraform.md) and
+[Secret Manager sync](secret-manager.md) support only the Vision AI bearer key.
+
+For an authorized **paid** adapter check, use a private settings file and
+non-sensitive, provider-readable test URLs. The command below submits one
+task directly, outside MCP budgets and ownership tracking.
+
+```bash
+uv run python scripts/smoke_omnihuman.py --image https://example.org/face.jpg --audio https://example.org/voice.wav
+```
+
+Replace the example URLs before use. For private links, use `--image - --audio -`
+and supply the image and audio URLs on separate lines through standard input.
+This keeps signed links out of the process arguments. Direct bearer checks can run
+with the bearer key alone. Signing also requires the feature flag. The script
+prints the task ID and status and withholds the temporary output URL. Save the
+ID to recover after a timeout. `--cancel` still submits first and can only
+cancel a queued task. If the provider declines cancellation, the script
+reports `canceled=False` and exits with status 1. Check the existing task
+before submitting another request.
 
 ## Object storage (TOS or S3)
 

@@ -12,6 +12,7 @@ import respx
 
 from ark_mcp.domain.errors import ProviderError
 from ark_mcp.providers.modelark.client import ModelArkGateway
+from ark_mcp.providers.modelark.schemas import SeedreamProviderResponse
 from ark_mcp.providers.modelark.seedream import SeedreamService
 
 MODELARK_BASE = "https://ark.ap-southeast.bytepluses.com/api/v3"
@@ -220,6 +221,79 @@ class TestSeedreamResponseParsing:
         assert usage.prompt_tokens == 15
         assert usage.completion_tokens == 30
         assert usage.total_tokens == 45
+
+    @pytest.mark.parametrize("bad", [True, False, -1, 0.5, 2**53 + 1, "invalid", {}, []])
+    def test_invalid_usage_counts_are_isolated_from_valid_image_metadata(self, bad: object) -> None:
+        valid = {
+            "prompt_tokens": 0,
+            "completion_tokens": 19,
+            "total_tokens": 19,
+            "input_images": 2,
+            "generated_images": 1,
+            "output_tokens": 19,
+        }
+        for field in valid:
+            reported = {**valid, field: bad}
+            response = SeedreamProviderResponse.model_validate(
+                {
+                    "usage": reported,
+                    "data": [{"url": "https://example.org/image.png", "size": "1K"}],
+                }
+            )
+            usage = SeedreamService.extract_usage(response)
+            metadata = SeedreamService.extract_generation_metadata(response)
+            assert usage.model_dump() == {**valid, field: None}
+            assert metadata.usage == usage
+            assert metadata.images[0].size == "1K"
+            assert response.usage is not None and response.usage[field] == bad
+            assert type(response.usage[field]) is type(bad)
+
+    def test_compatible_numeric_counts_do_not_change_raw_billing_inputs(self) -> None:
+        reported = {
+            "input_images": "0",
+            "generated_images": "2",
+            "total_tokens": "42.0",
+            "output_tokens": 42.0,
+        }
+        response = SeedreamProviderResponse.model_validate({"usage": reported})
+        usage = SeedreamService.extract_usage(response)
+        assert (
+            usage.input_images,
+            usage.generated_images,
+            usage.total_tokens,
+            usage.output_tokens,
+        ) == (0, 2, 42, 42)
+        assert response.usage == reported
+
+    @respx.mock
+    @pytest.mark.parametrize("usage", ["invalid", [], True])
+    async def test_non_object_usage_cannot_discard_a_successful_batch(
+        self, service: SeedreamService, usage: object
+    ) -> None:
+        images = [{"url": "https://example.org/1.png"}, {}, {"b64_json": "YWJj"}]
+        endpoint = respx.post(f"{MODELARK_BASE}/images/generations").respond(
+            200, json={"data": images, "usage": usage}, headers={"X-Request-Id": "req-batch"}
+        )
+        response, request_id = await service.generate(
+            service.build_request(model="test", prompt="Lamp", max_images=3)
+        )
+        assert endpoint.call_count == 1 and request_id == "req-batch"
+        assert (
+            response.usage is None and service.extract_generation_metadata(response).usage is None
+        )
+        assert response.data[0].url == images[0]["url"] and response.data[2].b64_json == "YWJj"
+        assert [error.index for error in service.extract_item_errors(response)] == [1]
+
+    @respx.mock
+    async def test_invalid_usage_without_any_output_remains_ambiguous(
+        self, service: SeedreamService
+    ) -> None:
+        respx.post(f"{MODELARK_BASE}/images/generations").respond(
+            200, json={"data": [{}], "usage": ["invalid"]}
+        )
+        with pytest.raises(ProviderError) as exc:
+            await service.generate(service.build_request(model="test", prompt="Lamp"))
+        assert exc.value.code == "INVALID_RESPONSE" and exc.value.ambiguous_completion
 
     @respx.mock
     async def test_created_at_format(self, service: SeedreamService) -> None:

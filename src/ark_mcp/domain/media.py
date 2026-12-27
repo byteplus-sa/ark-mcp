@@ -12,9 +12,9 @@ reaching the provider.
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Annotated, ClassVar, Literal
+from typing import ClassVar, Literal
 
-from pydantic import AnyUrl, BaseModel, Field, UrlConstraints, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 from ark_mcp.domain.artifacts import MediaType
 from ark_mcp.domain.assets import AssetUriError, is_asset_uri, parse_asset_uri
@@ -28,9 +28,8 @@ from ark_mcp.security.media_policy import (
     validate_image_mime,
     validate_video_mime,
 )
+from ark_mcp.security.url_policy import HttpsUrl as HttpsUrl
 from ark_mcp.security.url_policy import UrlValidationError, validate_url
-
-HttpsUrl = Annotated[AnyUrl, UrlConstraints(allowed_schemes=["https"])]
 
 ASSET_REFERENCE_URL_DESCRIPTION = (
     "HTTPS URL of the media, or 'asset://<asset_id>' for an Active private asset library "
@@ -48,7 +47,7 @@ def validate_reference_url(url: str, *, allow_asset: bool, log_event: str) -> No
         if not allow_asset:
             raise ValueError(
                 "asset:// references are not supported for this input. They work in "
-                "Seedance references (and in Seedream / Seed Audio when "
+                "Seedance references (and in Seedream / Seed Audio 1.0 when "
                 "BYTEPLUS_MODELARK_ASSET_REFERENCE_MODE allows it)."
             )
         try:
@@ -59,7 +58,7 @@ def validate_reference_url(url: str, *, allow_asset: bool, log_event: str) -> No
     try:
         validate_url(url)
     except UrlValidationError as exc:
-        log_warning(log_event, error=str(exc))
+        log_warning(log_event, error=type(exc).__name__)
         raise ValueError(UrlValidationError.safe_message) from exc
 
 
@@ -142,7 +141,14 @@ class ReferenceImageInput(MediaSource):
     MEDIA_CATEGORY: ClassVar[MediaType] = MediaType.IMAGE
     ALLOW_ASSET_URI: ClassVar[bool] = True
 
-    url: str | None = Field(default=None, description=ASSET_REFERENCE_URL_DESCRIPTION)
+    url: str | None = Field(
+        default=None,
+        description=(
+            "HTTPS image URL, required when kind is 'url'. Seedream and Seed Audio 1.0 "
+            "also accept asset://<asset_id> for an Active Image when the server enables "
+            "asset resolution. Seed Audio 1.5 rejects asset URIs."
+        ),
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -167,8 +173,9 @@ class AudioReference(BaseModel):
     url: str | None = Field(
         default=None,
         description=(
-            "HTTPS URL of the reference audio, or 'asset://<asset_id>' for an Active private "
-            "Audio asset. Required when kind is 'url'."
+            "HTTPS audio URL, required when kind is 'url'. Seed Audio 1.0 also accepts "
+            "asset://<asset_id> for an Active Audio asset when the server enables asset "
+            "resolution. Seed Audio 1.5 rejects asset URIs."
         ),
     )
     data: str | None = Field(

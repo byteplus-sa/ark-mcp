@@ -4,7 +4,6 @@ import asyncio
 import base64
 import json
 from collections.abc import Iterator
-from io import BytesIO
 from typing import Any
 
 import httpx
@@ -12,11 +11,11 @@ import pytest
 import respx
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
-from PIL import Image
 
 from ark_mcp.config.env import get_settings
 from ark_mcp.config.model_capabilities import refresh_capability_registry
 from ark_mcp.server import create_server
+from tests.fixtures.images import solid_image
 
 MODEL = "dola-seedream-5-5-261028"
 ARK_BASE = "https://ark.test.example.com/api/v3"
@@ -71,7 +70,8 @@ async def test_seedream55_discovery_reports_default_and_transparency(configured:
 
 @pytest.mark.parametrize(
     ("size", "cost"),
-    [("2830x1634", 0.06), ("2300x2011", 0.19), ("3840x2160", 0.19)],
+    # Two 2K or UHD outputs, each with two paid references.
+    [("2830x1634", 0.102), ("2300x2011", 0.19), ("3840x2160", 0.19)],
 )
 async def test_seedream55_dry_run_prices_high_resolution_variations_and_references(
     configured: None, size: str, cost: float
@@ -159,10 +159,7 @@ async def test_seedream55_transparent_dry_run_matches_example(configured: None) 
 async def test_seedream55_persists_and_inspects_large_uhd_png(
     configured: None, response_format: str
 ) -> None:
-    buffer = BytesIO()
-    with Image.new("RGBA", (3840, 2160), (0, 40, 220, 127)) as image:
-        image.save(buffer, format="PNG", compress_level=0)
-    image_bytes = buffer.getvalue()
+    image_bytes = solid_image((3840, 2160), (0, 40, 220, 127)).pngsave_buffer(compression=0)
     assert len(image_bytes) > 10 * 1024 * 1024
     item = {"size": "3840x2160", "output_format": "png", "background": "transparent"}
     with respx.mock:
@@ -201,10 +198,7 @@ async def test_seedream55_persists_and_inspects_large_uhd_png(
 async def test_seedream55_job_keeps_png_metadata_when_format_is_omitted(
     configured: None, variations: int, persist: bool
 ) -> None:
-    buffer = BytesIO()
-    with Image.new("RGBA", (3840, 2160), (255, 0, 0, 0)) as image:
-        image.save(buffer, format="PNG")
-    image_bytes = buffer.getvalue()
+    image_bytes = solid_image((3840, 2160), (255, 0, 0, 0)).pngsave_buffer()
     item = (
         {"b64_json": base64.b64encode(image_bytes).decode()}
         if persist

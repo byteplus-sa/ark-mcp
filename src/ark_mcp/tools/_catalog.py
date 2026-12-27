@@ -84,6 +84,22 @@ class ToolDefinition:
     annotations: Mapping[str, bool]
 
 
+def tool_annotations(
+    *,
+    read_only: bool = False,
+    destructive: bool = False,
+    idempotent: bool = False,
+    open_world: bool = True,
+) -> dict[str, bool]:
+    """Return fresh MCP hints, defaulting to a non-destructive generation request."""
+    return {
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": open_world,
+    }
+
+
 def _entry(
     name: str,
     output: str,

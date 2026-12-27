@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -93,7 +93,6 @@ class TestSeedAudioVariationsTool:
         self,
         test_env: None,
         fake_ctx: FakeContext,
-        temp_store: Any,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         audio_b64 = base64.b64encode(b"fake-audio").decode()
@@ -104,14 +103,13 @@ class TestSeedAudioVariationsTool:
             },
         )
 
-        with patch("ark_mcp.artifacts.registry.get_artifact_store", return_value=temp_store):
-            result = await seed_audio_generate(
-                SeedAudioGenerateInput(
-                    text_prompt="hello",
-                    variations=3,
-                ),
-                fake_ctx,
-            )
+        result = await seed_audio_generate(
+            SeedAudioGenerateInput(
+                text_prompt="hello",
+                variations=3,
+            ),
+            fake_ctx,
+        )
 
         assert isinstance(result, SeedAudioGenerateOutput)
         assert result.summary.total == 3
@@ -122,7 +120,6 @@ class TestSeedAudioVariationsTool:
         self,
         test_env: None,
         fake_ctx: FakeContext,
-        temp_store: Any,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         audio_b64 = base64.b64encode(b"fake").decode()
@@ -143,14 +140,13 @@ class TestSeedAudioVariationsTool:
             },
         )
 
-        with patch("ark_mcp.artifacts.registry.get_artifact_store", return_value=temp_store):
-            result = await seed_audio_generate(
-                SeedAudioGenerateInput(
-                    variation_prompts=["good", "bad", "good"],
-                    variations=3,
-                ),
-                fake_ctx,
-            )
+        result = await seed_audio_generate(
+            SeedAudioGenerateInput(
+                variation_prompts=["good", "bad", "good"],
+                variations=3,
+            ),
+            fake_ctx,
+        )
 
         assert result.summary.succeeded == 2
         assert result.summary.failed == 1
@@ -179,7 +175,6 @@ class TestSeedAudioVariationsTool:
         self,
         test_env: None,
         fake_ctx: FakeContext,
-        temp_store: Any,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         audio_b64 = base64.b64encode(b"fake-audio").decode()
@@ -187,10 +182,9 @@ class TestSeedAudioVariationsTool:
             monkeypatch, {"solo": {"code": 0, "audio": audio_b64, "duration": 2.0}}
         )
 
-        with patch("ark_mcp.artifacts.registry.get_artifact_store", return_value=temp_store):
-            result = await seed_audio_generate(
-                SeedAudioGenerateInput(variation_prompts=["solo"]), fake_ctx
-            )
+        result = await seed_audio_generate(
+            SeedAudioGenerateInput(variation_prompts=["solo"]), fake_ctx
+        )
 
         assert isinstance(result, SeedAudioGenerateOutput)
         assert result.summary is None
