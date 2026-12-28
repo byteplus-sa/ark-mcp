@@ -1498,8 +1498,11 @@ fallback, otherwise null). `model` is the configured audio model.
 Transcribe audio to text via Seed Speech ASR. Submits audio via HTTP and polls
 internally until transcription is complete. After submission, transient query failures
 retry the poll with the same request ID within the original polling deadline.
-An unresolved final poll keeps the estimated charge. Retain its request ID
-to investigate before starting another transcription.
+The [standard file API](https://docs.byteplus.com/en/docs/byteplusvoice/asraudiofile)
+uses a fixed `X-Api-Sequence: -1` and an empty JSON object for every query.
+An unresolved final poll keeps the estimated charge. The error includes the
+original ASR `request_id` and, when available, a separate diagnostic `log_id`.
+Investigate the original request before submitting again to avoid a second charge.
 
 **Execution:** Required background job. The local MCP task or Ark job ID
 protects the provider polling window, which can run for up to the configured

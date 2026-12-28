@@ -243,14 +243,31 @@ async def test_asr_uses_reported_milliseconds_or_retains_estimate(
     await assert_charged(fake_ctx, charge)
 
 
+def assert_asr_recovery(
+    result: ToolResult, ctx: FakeContext, request_id: str, *, submitted: bool
+) -> None:
+    for message in (str(result.content), " ".join(ctx.messages)):
+        assert f"request_id={request_id}" in message
+        assert "safe to retry" not in message.lower()
+        assert "do not resubmit" in message.lower()
+        if submitted:
+            assert "provider accepted" in message.lower()
+
+
 @pytest.mark.parametrize(
     "submit_status,query_status,api_status,uncertain",
     [
         (400, None, None, False),
         (503, None, None, True),
         (200, 503, None, True),
+        (200, 500, "55000000", True),  # HTTP failure with only a header diagnostic.
+        (200, 200, "45000081", True),  # The same ASR task can still return a transcript.
+        (200, 200, "45000001", True),  # An invalid query does not reject the audio.
+        (200, 200, "45000151", False),  # Explicitly rejected audio format.
         (200, None, "45000151", False),
         (200, None, "malformed-header", True),
+        (200, None, "45000081", True),  # A submit timeout cannot confirm rejection.
+        (200, None, "55000000", True),
         (200, 200, "20000003", False),
         (200, 200, "45000002", False),
         (200, 200, "55001010", False),  # ASR explicitly stopped the task.
@@ -271,11 +288,15 @@ async def test_asr_retains_estimate_only_for_unresolved_submissions(
 ) -> None:
     headers = {"x-api-status-code": api_status} if api_status else {}
     submit = respx.post(f"{_SPEECH}/auc/bigmodel/submit").respond(
-        submit_status, headers={} if query_status else headers, json={}
+        submit_status,
+        headers={} if query_status else {**headers, "X-Tt-Logid": "submit-log"},
+        json={},
     )
     if query_status:
         query = respx.post(f"{_SPEECH}/auc/bigmodel/query").respond(
-            query_status, headers={**headers, "Retry-After": "0"}, json={}
+            query_status,
+            headers={**headers, "Retry-After": "0", "X-Tt-Logid": "poll-log"},
+            json={},
         )
     result = await speech_to_text(
         SpeechToTextInput(audio=AsrAudioInput(audio_data="YQ==", audio_format="wav")), fake_ctx
@@ -283,11 +304,19 @@ async def test_asr_retains_estimate_only_for_unresolved_submissions(
     assert isinstance(result, ToolResult) and result.is_error
     assert submit.call_count == 1
     if query_status:
-        assert query.call_count == (3 if query_status == 503 else 1)
+        transient = query_status in {500, 503} or api_status in {"45000081", "55000031"}
+        assert query.call_count == (3 if transient else 1)
     assert "malformed-header" not in str(result.content)
     if uncertain:
         assert "ambiguous_completion=True" in str(result.content)
         assert "retryable=False" in str(result.content)
+        original_id = submit.calls.last.request.headers["X-Api-Request-Id"]
+        assert_asr_recovery(result, fake_ctx, original_id, submitted=query_status is not None)
+        if query_status in {500, 503}:
+            assert f"http_status={query_status}" in str(result.content)
+            assert "log_id=poll-log" in str(result.content)
+        if api_status in {"45000081", "55000000"}:
+            assert f"code={api_status}" in str(result.content)
     await assert_charged(fake_ctx, 10_000 if uncertain else 0)
 
 
@@ -317,13 +346,15 @@ async def test_audio_rejection_requires_a_recognized_error_envelope(
     await assert_charged(fake_ctx, charge)
 
 
-@pytest.mark.parametrize("failure", ["submit-gzip", "poll-gzip", "poll-json"])
+@pytest.mark.parametrize("failure", ["submit-gzip", "poll-gzip", "poll-json", "poll-timeout"])
 @respx.mock
 async def test_asr_unreadable_response_keeps_charge_without_leaking_or_resubmitting(
     fake_ctx: FakeContext, failure: str
 ) -> None:
     def unreadable(_request: httpx.Request) -> httpx.Response:
         headers = {"x-api-status-code": "20000000"}
+        if failure == "poll-timeout":
+            raise httpx.ReadTimeout("private-audio", request=_request)
         if failure == "poll-json":
             return httpx.Response(200, headers=headers, content=b'{"result":{"text":"private-audio')
         return httpx.Response(
@@ -337,7 +368,7 @@ async def test_asr_unreadable_response_keeps_charge_without_leaking_or_resubmitt
         submit.mock(side_effect=unreadable)
     else:
         submit.respond(200, json={})
-        respx.post(f"{_SPEECH}/auc/bigmodel/query").mock(side_effect=unreadable)
+        query = respx.post(f"{_SPEECH}/auc/bigmodel/query").mock(side_effect=unreadable)
 
     result = await speech_to_text(
         SpeechToTextInput(audio=AsrAudioInput(audio_data="YQ==", audio_format="wav")), fake_ctx
@@ -347,6 +378,11 @@ async def test_asr_unreadable_response_keeps_charge_without_leaking_or_resubmitt
     assert "ambiguous_completion=True" in str(result.content)
     assert "retryable=False" in str(result.content)
     assert "private-audio" not in str(result.content) + str(fake_ctx.messages)
+    original_id = submit.calls.last.request.headers["X-Api-Request-Id"]
+    assert_asr_recovery(result, fake_ctx, original_id, submitted=failure.startswith("poll-"))
+    if failure == "poll-timeout":
+        assert query.call_count == 3
+        assert "code=TIMEOUT" in str(result.content)
     if failure == "poll-json":
         assert "INVALID_RESPONSE" in str(result.content)
     await assert_charged(fake_ctx, 10_000)

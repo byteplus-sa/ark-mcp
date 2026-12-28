@@ -110,8 +110,9 @@ Seed Speech ASR. One background job submits, polls, and returns the full
 transcript; there is no separate provider task ID. Capped by
 `SEED_SPEECH_ASR_POLL_MAX_SECONDS` (default 600 s). After submission, transient query failures
 retry the poll with the same request ID within the original polling deadline.
-If a poll remains unresolved, keep the request ID and investigate before
-submitting the audio again. The server retains the estimated charge.
+If a poll remains unresolved, keep the original ASR `request_id` and investigate
+before submitting the audio again. A separate `log_id` identifies a provider
+diagnostic. The server retains the estimated charge.
 
 - Choose exactly one of `audio_url` (allowlisted provider or TOS HTTPS),
   `audio_data` (Base64), or `audio_file_path` (absolute path, **stdio only**),

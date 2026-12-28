@@ -1,6 +1,7 @@
 """Historical invariants crossing the MCP, provider and billing boundaries."""
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from itertools import product
 from pathlib import Path
@@ -16,6 +17,7 @@ from ark_mcp.config.env import Settings, get_settings
 from ark_mcp.domain.errors import NormalizedProviderError, ProviderError
 from ark_mcp.providers.modelark.schemas import ChatCompletionProviderResponse
 from ark_mcp.providers.modelark.understanding import SeedUnderstandingService
+from ark_mcp.providers.seed_speech.asr_http import SeedSpeechAsrHttpGateway
 from ark_mcp.runtime import BudgetLedger
 from ark_mcp.security.auth_context import AuthContext
 from ark_mcp.server import create_server
@@ -77,11 +79,18 @@ async def test_retry_cannot_erase_paid_answer(
         await ledger.close()
 
 
-@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize(
+    "status,code",
+    [(429, None), (503, None), (500, "55000000"), (200, "45000081"), (200, "55000031")],
+)
 @pytest.mark.parametrize("failures", [1, 2])
 @respx.mock
 async def test_asr_retries_only_the_poll(
-    status: int, failures: int, fake_ctx: FakeContext, monkeypatch: pytest.MonkeyPatch
+    status: int,
+    code: str | None,
+    failures: int,
+    fake_ctx: FakeContext,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """5bd0821. Poll failures must not restart a billable submit or reset its sequence."""
     settings = get_settings()
@@ -89,9 +98,20 @@ async def test_asr_retries_only_the_poll(
     endpoint = settings.seed_speech_asr_base_url + "/api/v3/auc/bigmodel"
     submit = respx.post(endpoint + "/submit").respond(200, json={})
     query = respx.post(endpoint + "/query")
+    attempts: list[int] = []
+    send_query = SeedSpeechAsrHttpGateway.query
+
+    async def observe_query(gateway: SeedSpeechAsrHttpGateway, *, task_id: str, sequence: int):
+        attempts.append(sequence)
+        return await send_query(gateway, task_id=task_id, sequence=sequence)
+
+    monkeypatch.setattr(SeedSpeechAsrHttpGateway, "query", observe_query)
+    headers = {"Retry-After": "0"}
+    if code:
+        headers["X-Api-Status-Code"] = code
     query.side_effect = [
         *[
-            httpx.Response(status, headers={"Retry-After": "0"}, json={"code": str(status)})
+            httpx.Response(status, headers=headers, json={} if code else {"code": str(status)})
             for _ in range(failures)
         ],
         httpx.Response(
@@ -107,9 +127,11 @@ async def test_asr_retries_only_the_poll(
     assert [c.request.headers["X-Api-Request-Id"] for c in query.calls] == [request_id] * (
         failures + 1
     )
-    assert [int(c.request.headers["X-Api-Sequence"]) for c in query.calls] == list(
-        range(failures + 1)
-    )
+    # Internal attempt numbers advance. The standard file API always uses a final packet.
+    assert attempts == list(range(failures + 1))
+    for call in query.calls:
+        assert call.request.headers["X-Api-Sequence"] == "-1"
+        assert json.loads(call.request.content) == {}
 
 
 async def test_concurrent_servers_use_their_own_model_in_discovery_and_workers(

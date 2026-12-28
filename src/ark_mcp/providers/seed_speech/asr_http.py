@@ -2,12 +2,11 @@
 
 Seed Speech ASR uses ``X-Api-Key`` authentication (lowercase header),
 distinct from ModelArk's ``Authorization: Bearer``. The gateway handles
-submit (POST .../submit), query (POST .../query with incrementing
-sequence), error normalization, and diagnostic ``X-Tt-Logid`` capture.
+submission, polling, error normalization and diagnostic ``X-Tt-Logid`` capture.
 
 .. important::
-   Query must use the **same** ``X-Api-Request-Id`` as submit, with
-   **incrementing** ``X-Api-Sequence`` values (0, 1, 2, ...).
+   Standard file ASR uses the same ``X-Api-Request-Id`` and a fixed
+   ``X-Api-Sequence: -1`` for submit and every query.
 """
 
 from __future__ import annotations
@@ -15,6 +14,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from ark_mcp.domain.errors import NormalizedProviderError, ProviderError
+from ark_mcp.providers.base import parse_retry_after
 from ark_mcp.providers.seed_speech.client import SpeechHttpGateway
 
 if TYPE_CHECKING:
@@ -36,6 +36,7 @@ class SeedSpeechAsrHttpGateway(SpeechHttpGateway):
         return {
             "x-api-key": self._api_key,
             "X-Api-Resource-Id": "volc.seedasr.auc",
+            "X-Api-Sequence": "-1",
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
@@ -83,11 +84,7 @@ class SeedSpeechAsrHttpGateway(SpeechHttpGateway):
             "POST",
             "/api/v3/auc/bigmodel/submit",
             json=body,
-            headers={
-                **self._headers(),
-                "X-Api-Request-Id": request_id,
-                "X-Api-Sequence": "-1",
-            },
+            headers={**self._headers(), "X-Api-Request-Id": request_id},
         )
         if response.status_code >= 400:
             raise self.normalize_error(response, "submit")
@@ -99,26 +96,16 @@ class SeedSpeechAsrHttpGateway(SpeechHttpGateway):
         return request_id
 
     _SUCCESS_STATUS = "20000000"
+    _TIMEOUT_STATUSES = frozenset({"45000081", "55000000"})
     _NON_TERMINAL_STATUSES = frozenset({"20000001", "20000002"})
 
-    @staticmethod
-    def _status(response: httpx.Response) -> str | None:
-        status: str | None = response.headers.get("x-api-status-code")
-        if status is None or (len(status) == 8 and status.isascii() and status.isdecimal()):
-            return status
-        return "INVALID_STATUS"
-
     async def query(self, *, task_id: str, sequence: int) -> dict[str, Any] | None:
-        """Poll for ASR result. Returns None if still processing."""
+        """Poll for the result. ``sequence`` counts local attempts, not audio packets."""
         response = await self._request(
             "POST",
             "/api/v3/auc/bigmodel/query",
-            json={"id": task_id},
-            headers={
-                **self._headers(),
-                "X-Api-Request-Id": task_id,
-                "X-Api-Sequence": str(sequence),
-            },
+            json={},
+            headers={**self._headers(), "X-Api-Request-Id": task_id},
         )
         if response.status_code >= 400:
             raise self.normalize_error(response, "query", side_effect=False)
@@ -160,7 +147,11 @@ class SeedSpeechAsrHttpGateway(SpeechHttpGateway):
                 code=code,
                 message=message or f"Seed Speech ASR {operation} failed with status code {code}.",
                 request_id=cls.extract_request_id(response),
-                retryable=False,
-                ambiguous_completion=operation == "submit" and code == "INVALID_STATUS",
+                # A query timeout or a busy service can hide a completed transcript.
+                retryable=operation == "query"
+                and (code in cls._TIMEOUT_STATUSES or code == "55000031"),
+                retry_after_seconds=parse_retry_after(response.headers.get("Retry-After")),
+                ambiguous_completion=operation == "submit"
+                and (code in cls._TIMEOUT_STATUSES or code == "INVALID_STATUS"),
             )
         )

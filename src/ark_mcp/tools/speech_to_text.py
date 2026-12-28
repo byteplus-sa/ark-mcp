@@ -30,7 +30,7 @@ from ark_mcp.security.media_policy import decode_base64_safely
 from ark_mcp.security.url_policy import UrlValidationError, validate_url
 from ark_mcp.tools._catalog import tool_annotations
 from ark_mcp.tools._cost import asr_cost, log_cost_estimate
-from ark_mcp.tools._errors import provider_error_result
+from ark_mcp.tools._errors import format_provider_error_text, provider_error_result
 from ark_mcp.tools._task_execution import context_log
 
 _STT_MAX_BYTES = 200 * 1024 * 1024
@@ -47,9 +47,13 @@ def _unresolved_asr_poll(exc: ProviderError) -> bool:
         return exc.operation in {"query_asr", "query_asr_task"}
     # Standard file ASR reports silent audio, rejected input and stopped
     # tasks explicitly. Other statuses can mean the result could not be read.
-    return exc.http_status != 200 or not (
-        exc.code in {"20000003", "55001010", "55001011"} or (exc.code or "").startswith("45")
-    )
+    return exc.http_status != 200 or exc.code not in {
+        "20000003",  # Silent audio.
+        "45000002",  # Empty audio.
+        "45000151",  # Unsupported audio format.
+        "55001010",
+        "55001011",
+    }
 
 
 class AsrAudioInput(BaseModel):
@@ -197,13 +201,24 @@ async def speech_to_text(input: SpeechToTextInput, ctx: Context) -> SpeechToText
             except ProviderError as exc:
                 # A failed read can be retried by the service. Retrying the tool
                 # submits new audio, so retain the estimate unless ASR rejected it.
-                if not _unresolved_asr_poll(exc):
+                if _unresolved_asr_poll(exc):
+                    message = "The provider accepted the audio, but the result is unknown."
+                elif exc.ambiguous_completion:
+                    message = "The provider may have accepted the audio."
+                else:
                     raise
+                # A poll's diagnostic log ID is distinct from the ID used to query ASR.
+                if exc.request_id and exc.request_id != client_request_id:
+                    message += f" Provider log_id={exc.request_id}."
                 unresolved = exc.error.model_copy(
                     update={
+                        "message": (
+                            f"{message} Do not resubmit automatically. "
+                            "Investigate the original request first to avoid a second charge."
+                        ),
                         "ambiguous_completion": True,
                         "retryable": False,
-                        "request_id": exc.request_id or client_request_id,
+                        "request_id": client_request_id,
                     }
                 )
                 raise ProviderError(unresolved) from exc
@@ -212,7 +227,8 @@ async def speech_to_text(input: SpeechToTextInput, ctx: Context) -> SpeechToText
             if result.duration_ms is not None and 0 < result.duration_ms < 5 * 3_600_000:
                 record_cost(asr_cost(result.duration_ms))
     except ProviderError as exc:
-        await context_log(ctx, "error", f"Speech-to-text failed: {exc.message}")
+        detail = format_provider_error_text(exc) if exc.ambiguous_completion else exc.message
+        await context_log(ctx, "error", f"Speech-to-text failed: {detail}")
         return provider_error_result(exc)
     finally:
         await service.close()

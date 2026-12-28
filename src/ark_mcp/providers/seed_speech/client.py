@@ -42,6 +42,20 @@ class SpeechHttpGateway(ApiKeyGateway):
 
     extract_log_id = extract_request_id
 
+    @staticmethod
+    def _status(response: httpx.Response) -> str | None:
+        status: str | None = response.headers.get("x-api-status-code")
+        if status is None:
+            return None
+        if (
+            len(status) == 8
+            and status.isascii()
+            and status.isdecimal()
+            and safe_response_field(response, status)
+        ):
+            return status
+        return "INVALID_STATUS"
+
     @classmethod
     def normalize_error(
         cls, response: httpx.Response, operation: str, *, side_effect: bool = True
@@ -51,6 +65,11 @@ class SpeechHttpGateway(ApiKeyGateway):
         status = response.status_code
 
         code, message = parse_error_fields(response)
+        if not code:
+            # Speech may supply only a header diagnostic, including on HTTP 5xx.
+            header = cls._status(response)
+            if header and header.startswith(("45", "55")):
+                code = header
 
         retryable = status == 429 or status >= 500
         retry_after = response.headers.get("Retry-After")
