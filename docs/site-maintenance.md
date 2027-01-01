@@ -1,5 +1,11 @@
 # Documentation Site
 
+**Ark MCP is discontinued.** The homepage redirects to
+[BytePlus Seed MCP](https://byteplus-sa.github.io/seed-mcp-docs/).
+Existing handbook and tool URLs remain available for reference.
+The [Starlight route middleware](https://starlight.astro.build/guides/route-data/)
+in `docs/site/src/archive.ts` adds the archive banner and hides editing links.
+
 The Ark MCP handbook is published through Astro/Starlight. The site framework
 lives in `docs/site/`; human-written pages remain in `docs/`, alongside the
 existing handbook. Tool pages are generated from the static MCP catalog and

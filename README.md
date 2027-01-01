@@ -1,14 +1,25 @@
 # Ark Seed Multimodal MCP Server
 
+> [!WARNING]
+> **Ark MCP has been discontinued.** All versions are unsupported and will
+> receive no further updates, bug fixes, or security patches.
+>
+> Use **[BytePlus Seed MCP](https://byteplus-sa.github.io/seed-mcp-docs/)** for new and existing projects.
+> [Set up a remote or local connection](https://byteplus-sa.github.io/seed-mcp-docs/getting-started/),
+> [check the available tools](https://byteplus-sa.github.io/seed-mcp-docs/capabilities/),
+> or [install the optional Seed MCP skill](https://byteplus-sa.github.io/seed-mcp-docs/setup/agent-skill/).
+> Tool names and workflows differ. Check your integration before switching.
+
+The code, releases, and guides below are preserved for historical reference.
+
 A Python [Model Context Protocol](https://modelcontextprotocol.io) server
 built on [FastMCP](https://gofastmcp.com) that exposes BytePlus multimodal
 generation through a typed, safe tool surface.
 
 ## Documentation
 
-Read the [Ark MCP documentation](https://byteplus-sa.github.io/ark-mcp/) for
-installation, client integrations, worked examples, and generated input/output
-schemas for every catalog tool.
+The [archived Ark MCP tool reference](https://byteplus-sa.github.io/ark-mcp/capabilities/)
+describes the original tools and their input and output schemas.
 
 The source guides cover [installation](docs/setup/install.md),
 [client integrations](docs/integrations/index.md),
@@ -22,11 +33,9 @@ The source guides cover [installation](docs/setup/install.md),
 
 ## Releases
 
-Version bumps and changelogs are reviewed in automated release PRs. Merging
-one publishes a tested GitHub Release with Python distributions and versioned
-GHCR images. `latest` follows releases; `edge` follows passing main builds.
-See [release policy and installation](docs/releases.md) and the
-[changelog](docs/changelog.md). PyPI publication is not configured.
+[v0.8.0](https://github.com/byteplus-sa/ark-mcp/releases/tag/v0.8.0) was the
+final release. The Python distributions and container images are retained
+without further updates. See the [release history](docs/changelog.md).
 
 ## What It Does
 
@@ -235,6 +244,9 @@ sequenceDiagram
 ```
 
 ## Quick Start
+
+For new installations, follow the [Seed MCP setup guide](https://byteplus-sa.github.io/seed-mcp-docs/getting-started/).
+The instructions below apply only to legacy Ark MCP installations.
 
 For agent-guided installation or updates, use the
 [`ark-mcp-setup` skill](.agents/skills/ark-mcp-setup/SKILL.md). It detects the
@@ -466,7 +478,7 @@ See the project configuration for license details.
 
 ## Status
 
-The provider surfaces and both transports are implemented. CI enforces offline
+**Maintenance has ended.** The final CI configuration included offline
 regression tests and coverage, formatting/lint, strict typing, security scans,
 package builds, dependency auditing, and container health. Remote HTTP requires
 a shared MCP key hash (`MCP_API_KEY_SHA256`) and is intentionally fail-closed.

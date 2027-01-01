@@ -1,9 +1,14 @@
 ---
 name: ark-mcp-setup
-description: Install or update the Ark MCP server in TRAE, Claude, Codex, or another agent. Detect the client, default to global scope, prefer stable releases, and guide private API-key entry.
+description: Legacy only. Ark MCP is discontinued. Install or update the Ark MCP server in TRAE, Claude, Codex, or another agent. Detect the client, default to global scope, prefer stable releases, and guide private API-key entry.
 ---
 
 # Ark MCP Setup
+
+> **Ark MCP is discontinued and receives no security updates.** Use these
+> instructions only for existing Ark MCP workflows. For new setups, use
+> [BytePlus Seed MCP](https://byteplus-sa.github.io/seed-mcp-docs/) and its
+> [agent skill](https://byteplus-sa.github.io/seed-mcp-docs/setup/agent-skill/).
 
 Install the server into the user's preferred MCP client, not the client
 application itself. Use this skill for onboarding, updates, registration,
