@@ -1,26 +1,23 @@
 # Security Policy
 
-## Supported versions
+## Support has ended
 
-Security fixes are applied to the latest release in the `0.1.x` series and to
-the current `main` branch. Earlier versions are not supported.
+**No version of Ark MCP receives security updates.** This includes the
+`main` branch, all releases, and the published container images.
+The repository is preserved for historical reference.
 
-## Reporting a vulnerability
+For maintained software, [set up BytePlus Seed MCP](https://byteplus-sa.github.io/seed-mcp-docs/getting-started/)
+and [review its available tools](https://byteplus-sa.github.io/seed-mcp-docs/capabilities/)
+before migrating your integration.
 
-Do not disclose suspected vulnerabilities in public issues, pull requests, or
-discussions.
+## Existing deployments
 
-While this repository remains private, report concerns through an established
-private BytePlus/ByteDance maintainer channel. After the repository is public,
-use GitHub's **Report a vulnerability** flow, which will be enabled before the
-visibility change.
-
-Include enough information to reproduce the issue, its potential impact, and
-any suggested mitigation. We will acknowledge reports promptly, coordinate a
-fix privately, and publish an advisory only after a fix is available.
+If you operate an Ark MCP instance, you are responsible for securing it until
+you retire it. Report suspected issues privately to the operator of the
+affected deployment. Do not disclose vulnerability details in public.
 
 ## Secrets
 
 Never include provider API keys, access tokens, generated credentials, or
 customer data in a report. If a credential is exposed, revoke or rotate it
-immediately and report the exposure through a private maintainer channel.
+immediately and notify the affected operator privately.

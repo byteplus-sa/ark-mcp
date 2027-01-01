@@ -1,9 +1,14 @@
 ---
 name: ark-mcp
-description: Use the BytePlus Ark Seed multimodal MCP server to generate images (Seedream), full-scene audio (Seed Audio), text-to-speech (Seed TTS 3.0), video (Seedance 2.0, 2.5, 2.6 and Flash variants) and OmniHuman avatar video; understand images, video and audio; transcribe speech; manage the asset library; look up existing moderation block reasons through trusted local foreground calls. Flow - ark_list_models for exact model IDs and limits, then one create tool per product through ark_job_submit (supported variations, dry_run), then gen_task_get or omnihuman_get_task to poll provider tasks, then seed_media_* for artifacts.
+description: Legacy only. Ark MCP is discontinued. Use the BytePlus Ark Seed multimodal MCP server to generate images (Seedream), full-scene audio (Seed Audio), text-to-speech (Seed TTS 3.0), video (Seedance 2.0, 2.5, 2.6 and Flash variants) and OmniHuman avatar video; understand images, video and audio; transcribe speech; manage the asset library; look up existing moderation block reasons through trusted local foreground calls. Flow - ark_list_models for exact model IDs and limits, then one create tool per product through ark_job_submit (supported variations, dry_run), then gen_task_get or omnihuman_get_task to poll provider tasks, then seed_media_* for artifacts.
 ---
 
 # Ark Seed Multimodal MCP Server
+
+> **Ark MCP is discontinued and receives no security updates.** Use these
+> instructions only for existing Ark MCP workflows. For new setups, use
+> [BytePlus Seed MCP](https://byteplus-sa.github.io/seed-mcp-docs/) and its
+> [agent skill](https://byteplus-sa.github.io/seed-mcp-docs/setup/agent-skill/).
 
 Typed MCP tools for BytePlus multimodal generation, over `stdio` or Streamable
 HTTP. The server already publishes every tool's description and schema, so this

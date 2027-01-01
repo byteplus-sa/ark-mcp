@@ -43,7 +43,8 @@ export default defineConfig({
         alt: "",
       },
       description:
-        "Set up Ark MCP in your AI client and use BytePlus image, video, audio, understanding and media tools.",
+        "Archived documentation for Ark MCP. Use BytePlus Seed MCP for current setup and tools.",
+      routeMiddleware: "./src/archive.ts",
       social: [
         {
           icon: "github",
@@ -51,9 +52,6 @@ export default defineConfig({
           href: "https://github.com/byteplus-sa/ark-mcp",
         },
       ],
-      editLink: {
-        baseUrl: "https://github.com/byteplus-sa/ark-mcp/edit/main/docs/",
-      },
       customCss: ["./src/styles/custom.css"],
       plugins: [starlightLinksValidator({ errorOnRelativeLinks: false })],
       expressiveCode: {
